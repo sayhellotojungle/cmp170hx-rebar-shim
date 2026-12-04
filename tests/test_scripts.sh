@@ -36,9 +36,29 @@ trap cleanup EXIT
 
 # one PCI device directory: mkdev ROOT BDF vendor device class bar0 bar1 bar3
 # BAR1 and BAR3 are "start end"; use "-" for a BAR that is not implemented.
+
+# eight little-endian bytes, the way a 64-bit BAR register pair reads back
+le64() {
+    local v=$(( $1 )) i out=""
+    for i in 0 1 2 3 4 5 6 7; do
+        out="$out\\x$(printf '%02x' $(( (v >> (i * 8)) & 0xff )))"
+    done
+    printf "$out"
+}
+
+# Say what a fake device's BAR register answers, which is not necessarily what
+# its resource file says: that disagreement is a real failure mode, and the only
+# way to test the check for it is to be able to draw one.
+set_bar_reg() {
+    local dir="$1" bar="$2"
+    [ -f "$dir/config" ] || : > "$dir/config"
+    le64 "$3" | dd of="$dir/config" bs=1 seek=$(( 0x10 + bar * 4 )) \
+        conv=notrunc status=none
+}
+
 mkdev() {
     local root="$1" bdf="$2" vendor="$3" device="$4" class="$5" bar0="$6" bar1="$7" bar3="$8"
-    local d="$root/$bdf"
+    local d="$root/$bdf" pair rn addr
     mkdir -p "$d"
     printf '%s\n' "$vendor" > "$d/vendor"
     printf '%s\n' "$device" > "$d/device"
@@ -64,6 +84,15 @@ mkdev() {
         printf '0x0000000000000000 0x0000000000000000 0x0000000000000000\n'
         printf '0x0000000000000000 0x0000000000000000 0x0000000000000000\n'
     } > "$d/resource"
+    # the same addresses in config space, so that a fixture that is healthy
+    # passes the register check and only a deliberately patched one trips it
+    : > "$d/config"
+    for pair in "0 $bar0" "1 $bar1" "3 $bar3"; do
+        rn="${pair%% *}"
+        addr="${pair#* }"
+        [ "$addr" = "-" ] && continue
+        set_bar_reg "$d" "$rn" "${addr%%-*}"
+    done
 }
 
 # params the module would have exported for the mixed box
@@ -173,6 +202,21 @@ show_on_failure() {
     echo "  ---- output of $name ----"
     sed 's/^/  | /' "$root/out"
     echo "  -------------------------"
+}
+
+# the lines verify.sh printed about one card: its own line plus whatever is
+# indented under it, up to the next card. Needed to say that a note appeared for
+# this card and not for that one, which a whole-file grep cannot.
+under_card() {
+    local bdf="$1" file="$2"
+    awk -v want="$bdf (" '
+        {
+            head = substr($0, 1, 1)
+            if (head != " " && head != "\t")
+                on = (substr($0, 1, length(want)) == want)
+            if (on) print
+        }
+    ' "$file"
 }
 
 echo "verify.sh against a described box"
@@ -320,6 +364,86 @@ got="$(run_verify "$T")"
 CHECK 0 "$got" "auto sizes, probe boot" "verify.sh exit status" || show_on_failure 0 "$got" autosize-probe "$T"
 grep -q 'nothing here could compare it' "$T/out"
 CHECK 0 "$?" "auto sizes, probe boot" "says the size came from the cards themselves"
+
+# 13. the BIOS gave this box no 64-bit window: the module refuses to lay anything
+#     out and, since it writes nothing, it stays loaded. The report has to see the
+#     module, say what it was told, and say that no plan was applied - the state
+#     where the module used to remove itself and take its parameters with it.
+T="$TROOT/no-aperture"; mkdir -p "$T"; mkgood "$T"
+mkdev "$T/dev" 0000:05:00.0 0x10de 0x20b5 0x030200 - - -
+mkdev "$T/dev" 0000:06:00.0 0x10de 0x20b5 0x030200 - - -
+mkdev "$T/dev" 0000:09:00.0 0x10de 0x20c2 0x030200 - - -
+cat > "$T/dmesg" <<'EOF'
+cmp_rebar_shim: 0000:05:00.0 peer: want BAR1 131072 MiB (the card's own maximum), floor 0 MiB (none: down to the bottom of its ladder), BAR3 32 MiB, bus idx pending
+cmp_rebar_shim: no 64-bit window to work inside: 0000:00:01.1's prefetchable window has no parent and bus 00 has none either, so the firmware gave this box no 64-bit MMIO at all. The cards ask for 262208 MiB; either give the chipset that much 64-bit decoding (Above 4G Decoding, MMIOH base and size) or name a range you know it decodes with top_start= and top_end= together
+cmp_rebar_shim: commit applied nothing (19), staying loaded; the lines above say why
+EOF
+got="$(run_verify "$T")"
+CHECK 1 "$got" "no 64-bit window from firmware" "verify.sh exit status" || show_on_failure 1 "$got" no-aperture "$T"
+grep -q 'NOT loaded' "$T/out"
+CHECK 1 "$?" "no 64-bit window from firmware" "the module is still there to be asked"
+grep -q 'the module was told 128 GiB' "$T/out"
+CHECK 0 "$?" "no 64-bit window from firmware" "names the BAR1 the cards did not get"
+grep -q '0000:05:00.0 (0x20b5, peer): BAR1 unassigned' "$T/out"
+CHECK 0 "$?" "no 64-bit window from firmware" "says the card was matched and got nothing, rather than that no GPU matched"
+grep -q 'no packed layout in dmesg' "$T/out"
+CHECK 0 "$?" "no 64-bit window from firmware" "says nothing was planned, let alone applied"
+
+# 14. the card decodes something other than where the kernel maps it. Every
+#     other comparison in verify.sh reads the kernel's copy of a BAR, so a BAR
+#     whose register disagrees is invisible to all of them - and a driver maps
+#     the copy, so it reads zero and the GPU never initialises. This is exactly
+#     what the box was left in by a build that handed the BAR3 size to the code
+#     writing the BAR3 address.
+T="$TROOT/reg-vs-tree"; mkdir -p "$T"; mkgood "$T"
+set_bar_reg "$T/dev/0000:09:00.0" 3 0x02000000
+got="$(run_verify "$T")"
+CHECK 1 "$got" "register against tree" "verify.sh exit status" || show_on_failure 1 "$got" reg-vs-tree "$T"
+grep -q 'BAR3 decodes 0x2000000, the kernel maps it at 0x6ffe000000' "$T/out"
+CHECK 0 "$?" "register against tree" "names the BAR that decodes a size instead of an address"
+grep -q 'a driver reads zero there' "$T/out"
+CHECK 0 "$?" "register against tree" "says what the disagreement does to the driver"
+grep -q '0000:05:00.0.*decodes' "$T/out"
+CHECK 1 "$?" "register against tree" "does not blame the cards whose registers agree"
+
+T="$TROOT/reg-agrees"; mkdir -p "$T"; mkgood "$T"
+got="$(run_verify "$T")"
+CHECK 0 "$got" "register agrees with the tree" "verify.sh exit status" || show_on_failure 0 "$got" reg-agrees "$T"
+grep -q 'the kernel maps it at' "$T/out"
+CHECK 1 "$?" "register agrees with the tree" "says nothing about a BAR that is fine"
+
+T="$TROOT/no-config"; mkdir -p "$T"; mkgood "$T"
+rm -f "$T/dev/0000:09:00.0/config"
+got="$(run_verify "$T")"
+CHECK 1 "$got" "unreadable config space" "verify.sh exit status" || show_on_failure 1 "$got" no-config "$T"
+grep -q 'cannot be read from its config space' "$T/out"
+CHECK 0 "$?" "unreadable config space" "reports that it could not look, rather than passing"
+
+# 15. the note about BAR3 outside the alignment gap. The packer calls both "the
+#     gap below BAR1" and "directly above BAR1" good layouts, so a BAR3 sitting
+#     directly above its BAR1 must not be complained about - the note used to
+#     fire on exactly the layout the mixed box boots with.
+T="$TROOT/bar3-adjacent"; mkdir -p "$T"; mkgood "$T"
+got="$(run_verify "$T")"
+CHECK 0 "$got" "BAR3 directly above BAR1" "verify.sh exit status" || show_on_failure 0 "$got" bar3-adjacent "$T"
+grep -q 'cost an extra alignment step' "$T/out"
+CHECK 1 "$?" "BAR3 directly above BAR1" "does not complain about a BAR3 that is where the packer puts it"
+
+T="$TROOT/bar3-loose"; mkdir -p "$T"; mkgood "$T"
+# The same card with its BAR3 parked away from its BAR1 rather than in the gap,
+# and the logged plan moved to match so that the note is the only thing left to
+# report. The note speaks only when the module logged a plan for the card, which
+# is what makes the claim: without our packer having placed that BAR3, a BAR3
+# somewhere else is not a cost we incurred.
+mkdev "$T/dev" 0000:06:00.0 0x10de 0x20b5 0x030200 0xfa000000-0xfaffffff \
+    0x0000004000000000-0x0000005fffffffff 0x0000006800000000-0x0000006801ffffff
+sed -i 's|BAR3 0x6000000000+32 MiB|BAR3 0x6800000000+32 MiB|' "$T/dmesg"
+got="$(run_verify "$T")"
+CHECK 0 "$got" "BAR3 far from BAR1" "verify.sh exit status" || show_on_failure 0 "$got" bar3-loose "$T"
+under_card 0000:06:00.0 "$T/out" | grep -q 'cost an extra alignment step'
+CHECK 0 "$?" "BAR3 far from BAR1" "says when a BAR3 really did cost an alignment step"
+under_card 0000:05:00.0 "$T/out" | grep -q 'cost an extra alignment step'
+CHECK 1 "$?" "BAR3 far from BAR1" "keeps quiet about the card whose BAR3 is in the gap"
 
 echo
 echo "check_boot_logs.sh runs read-only"

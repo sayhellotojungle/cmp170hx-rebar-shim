@@ -45,7 +45,18 @@ for d in "$SYSFS_DEVS"/*; do
     dev_id="$(cat "$d/device" 2>/dev/null)"
     cls="$(cat "$d/class" 2>/dev/null)"
 
-    read -r s1 e1 size1 < <(pci_bar "$d" 1) || continue
+    # A BAR1 that was never assigned is the failure worth reporting. pci_bar
+    # fails for it, and the card is matched by its IDs either way, so classify
+    # it anyway and let the size checks below say what it did not get; skipping
+    # here turned "the module refused to lay anything out" into "no target GPU
+    # matched", which is a different machine's problem.
+    if read -r s1 e1 size1 < <(pci_bar "$d" 1); then
+        :
+    else
+        s1=0
+        e1=0
+        size1=0
+    fi
     kind="$(shim_kind "$dev_id" "$cls" "$size1")"
     [ -n "$kind" ] || continue
     found=1
@@ -65,7 +76,17 @@ for d in "$SYSFS_DEVS"/*; do
     want=$SHIM_WANT_CMP
     [ "$kind" = peer ] && want=$SHIM_WANT_PEER
 
-    if [ "$size3" -gt 0 ]; then
+    if [ "$size1" -eq 0 ]; then
+        # never placed at all: the aperture, the order of loads, or a refused
+        # layout - the lines below say which size was wanted
+        if [ "$size3" -gt 0 ]; then
+            printf '%s (%s, %s): BAR1 unassigned  BAR3 %#x-%#x=%d MiB\n' \
+                "$bdf" "$dev_id" "$kind" "$s3" "$e3" "$((size3 >> 20))"
+        else
+            printf '%s (%s, %s): BAR1 unassigned  no BAR3\n' \
+                "$bdf" "$dev_id" "$kind"
+        fi
+    elif [ "$size3" -gt 0 ]; then
         printf '%s (%s, %s): BAR1 %#x-%#x=%d GiB  BAR3 %#x-%#x=%d MiB\n' \
             "$bdf" "$dev_id" "$kind" "$s1" "$e1" "$((size1 >> 30))" \
             "$s3" "$e3" "$((size3 >> 20))"
@@ -104,12 +125,38 @@ for d in "$SYSFS_DEVS"/*; do
                 fail=1
             fi
         fi
-        # the point of packing: BAR3 sits in the gap BAR1 leaves anyway
-        if [ "$size3" -gt 0 ] && [ "$s3" -ge "$((s1 + size1))" ] \
-           && [ "$((s3 + size3))" -ne "$s1" ]; then
-            echo "  note BAR3 is neither above nor directly below BAR1"
+        # the point of packing: BAR3 goes into the gap BAR1 leaves anyway, which
+        # means it is either directly below it or directly above it. Anything
+        # else paid for an extra alignment step, and that is worth a line - but
+        # "directly above" is a good layout, not a complaint, so it must not
+        # trigger the note.
+        if [ "$size3" -gt 0 ] && [ "$((s3 + size3))" -ne "$s1" ] \
+           && [ "$s3" -ne "$((s1 + size1))" ]; then
+            echo "  note BAR3 is neither directly below nor directly above BAR1: it cost an extra alignment step"
         fi
     fi
+
+    # The register against the tree. Everything above this line asked the kernel
+    # what the BARs are, and the kernel answers from its own copy; a card that
+    # decodes something else is not visible from there, and a driver mapping the
+    # copy reads zero forever. The plan comes from the module's log, which is the
+    # tree too, so this is the only comparison in the script that touches the
+    # hardware.
+    for pair in "1 $s1" "3 $s3"; do
+        rn="${pair%% *}"
+        want="${pair#* }"
+        [ "$rn" = 3 ] && [ "$size3" -eq 0 ] && continue
+        reg=""
+        read -r reg < <(pci_bar_reg "$d" "$rn")
+        if [ -z "$reg" ]; then
+            echo "  FAIL BAR$rn of $bdf cannot be read from its config space"
+            fail=1
+        elif [ "$reg" -ne "$want" ]; then
+            echo "  FAIL BAR$rn decodes $(printf '%#x' "$reg"), the kernel maps it at $(printf '%#x' "$want")"
+            echo "       (nothing answers at the mapped address: a driver reads zero there)"
+            fail=1
+        fi
+    done
 done
 if [ "$found" -eq 0 ]; then
     echo "no target GPU matched (cmp_devices=${SHIM_CMP_TXT:-none} peer_devices=${SHIM_PEER_TXT:-none} peer_class=$SHIM_PEER_CLASS)"

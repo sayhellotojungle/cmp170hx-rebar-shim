@@ -184,7 +184,22 @@ production probe log rather than out of the hardware:
    card's ReBAR capability into a size ladder with the requested size first
    (`target_ladder()`). It logs the tree it found: one `bus %02x idx %d parent %d`
    line per bridge, one line per target.
+   `pick_aperture()` then decides what range any of it may live in. The normal
+   answer is the window the host bridge gave the top bridge, read through that
+   window's `parent` pointer, because that is the range the firmware said the
+   chipset decodes. When the pointer is missing the root bus's own prefetchable
+   resource still says the same thing, so it is used and the log says so; when the
+   BIOS gave the box no 64-bit window at all (Above 4G Decoding off, MMIOH too
+   small) there is nothing in the kernel to read that from, and the range has to be
+   named with `top_start=` and `top_end=` together - that range is claimed from
+   `iomem_resource` first, so it cannot sit on RAM or another driver's region, but
+   whether the chipset decodes it stays the operator's claim, and the log says that
+   too. Refusing here used to take the module down with it, which left no
+   `/sys/module/cmp_rebar_shim/parameters` for `scripts/verify.sh` to read; it now
+   stays loaded and says what it could not do.
 2. `plan_bridges()` builds the constraints from the live resource tree, as above.
+   With an operator-named range there is no host bridge resource to walk for the
+   other root ports' windows, so nothing but the warning keeps them out.
 3. `shim_pack_fit()` answers. On `SHIM_ENOSPC` the log says what it was worth
    trying: each card's ladder, what the BARs would weigh at the bottom of every
    ladder, and the widest block the reserved ranges leave (`shim_largest_gap()`).
@@ -192,8 +207,8 @@ production probe log rather than out of the hardware:
    to what end-to-end placement would have cost (`naive_span()`) - that line is what
    `scripts/verify.sh` compares the hardware against.
 5. `check_plan()` re-derives the plan against the live tree: BARs inside their leaf
-   window, leaf windows inside their parent, everything inside the host bridge
-   window and inside `top_start`/`top_end`, windows 1 MiB granular
+   window, leaf windows inside their parent, everything inside the aperture from
+   step 1 (`top_start`/`top_end` when those named it), windows 1 MiB granular
    (`SHIM_WIN_GRAN`, what the bridge registers can express).
 6. `refuse_bound()` stops if a target's driver is still bound, unless `force=1`.
 
@@ -211,12 +226,20 @@ The writes after that, in order, with `stage` recording how far it got:
 13. `pci_bus_assign_resources()`, so the core claims anything still unassigned - it
     is told nothing about the addresses chosen here, which is why everything above
     has to be consistent before it runs;
-14. `pin_bar_pair()` writes each BAR pair into config space and **reads it back**;
+14. `pin_bar_pair()` writes each BAR pair into config space and **reads it back**.
+    It writes what the *resource tree* says, not what its caller hands it: the
+    tree is what the driver will map, so a caller holding a different number is
+    wrong and gets a warning, and a BAR with no address in the tree stops the
+    commit rather than being written. A register read-back that only agrees with
+    the value just written proves the write landed and nothing else - see the
+    0.2.0 entry on the BAR3 that was programmed with its own size.
     `write_bridge_pref_window()` / `write_bridge_mem_window()` program the window
     registers (the memory ones by hand, because the core skips the register write
     for a window that still has a parent);
-15. decode on, log `verify <bdf> BAR1 ... BAR3 ... cmd`, and `check_bridge_windows()`
-    confirms the window registers say what the plan said.
+15. decode on, log `verify <bdf> BAR1 ... reg ... BAR3 ... reg ... cmd` - both the
+    tree's range and what the register answers, and a difference between them is
+    a failed commit - and `check_bridge_windows()` confirms the window registers
+    say what the plan said.
 
 A failure from step 9 on lands on `restore_windows()` through `stage`, rather than
 on a subtree that decodes nothing.

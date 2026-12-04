@@ -126,7 +126,7 @@ loaded one was told. The ones that decide the layout:
 | `bar3_mib` | BAR3 for every target |
 | `cmp_devices` / `peer_devices` | comma separated device IDs |
 | `peer_class` | 1 = also take any NVIDIA 3D controller whose BAR1 is already >= 1 GiB |
-| `top_start` / `top_end` | confine the layout to a range; 0 = the host bridge window |
+| `top_start` / `top_end` | confine the layout to a range; 0 = the host bridge window. The one case where they are not optional: a BIOS that gave the box no 64-bit window at all leaves no range to read, so both have to be named together (`docs/TROUBLESHOOTING.md`) |
 | `fit_auto` | 1 = give way from the smallest advertised BAR1, one supported size at a time, never below a floor; 0 = report no space instead |
 
 ## dracut

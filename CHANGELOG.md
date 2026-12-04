@@ -71,6 +71,46 @@ since 2026-11-04, then rewrites what it does with the addresses.
 - The planned layout is re-derived and checked against the live resource tree
   before any register is touched, and a failure after the windows come down
   calls `restore_windows()` instead of leaving a subtree that decodes nothing.
+- **Where the aperture comes from is now a decision with three answers.** The
+  range used to be `top_res->parent`, and a box whose BIOS gave no 64-bit MMIO at
+  all - a power cycle that left `Above 4G Decoding` off, an MMIOH aperture too
+  small for these cards - has that pointer null and the module answered
+  `prefetchable window has no parent` with `-ENODEV`: it did not load, so
+  `/sys/module/cmp_rebar_shim/parameters`, the mode 0 probe and
+  `scripts/verify.sh`'s comparison all disappeared with it, and three lines of
+  dmesg was all anyone had. Now: the root bus's own prefetchable resource is
+  tried when the parent pointer is missing; if the firmware really gave nothing,
+  `top_start=` with `top_end=` names the range, and that range is claimed from
+  `iomem_resource` so it cannot sit on RAM or another driver's region (keeping
+  the claim after unload if a commit came up under it, so the allocator cannot
+  hand out what the bridges decode). Anything the module refuses still leaves it
+  loaded, and the log says what it would have needed.
+- **A BAR register has to agree with the resource tree, and proving that takes
+  two readings.** The manual BAR write that `mode=5` grew was handed the BAR3
+  *size* where the address belonged: 32 MiB went into the address register, the
+  register was read back, it said 32 MiB, and the pin was reported good. The
+  kernel mapped that BAR where the plan said, the card decoded it at
+  `0x02000000`, and the driver's first probe died in `kbusVerifyBar2_GM107` -
+  which writes its test pattern through the virtual BAR2 that BAR3 is - reading
+  back zero, `NV_ERR_MEMORY_ERROR`, `RmInitAdapter failed! (0x24:0x72:1281)`,
+  and then a `WPR2 already up` storm from every retry that inherited the half
+  initialisation the first attempt abandoned. Nothing in the log looked wrong,
+  because the check that should have caught it compared the register with the
+  value it had just been told to write. `pin_bar_pair()` now takes the addresses
+  it writes from the resource tree - the thing the driver maps - warns if a
+  caller disagrees with the tree, refuses to write an address the tree does not
+  have, and the verify step compares register against tree for every pinned
+  BAR. `scripts/verify.sh` gained the same comparison from outside, reading the
+  registers out of the device's `config` file: until then every address it
+  checked came from the kernel's copy, so both sides of the comparison were
+  witnesses to the same bookkeeping. Its note about a BAR3 outside the alignment
+  gap was wrong in the other direction: it fired on a BAR3 sitting *directly
+  above* its BAR1, which is a layout the packer is proud of, and stayed quiet
+  about nothing - it now only speaks when the BAR3 is adjacent to neither end.
+- `verify.sh` on that same box said `no target GPU matched`, which is a different
+  machine's problem: it skipped a card whose BAR1 read as unassigned, so the one
+  failure worth reporting looked like an empty box. Matched cards are now
+  reported as `BAR1 unassigned` and fail the check.
 - `mode=0` prints the full plan `mode=5` would write, including what end-to-end
   placement would have cost, so a new machine can be assessed without writing
   anything. On no plan it logs each card's size ladder, what the BARs weigh at

@@ -139,14 +139,18 @@ static bool fit_auto = true;
 module_param(fit_auto, bool, 0444);
 MODULE_PARM_DESC(fit_auto, "shrink BAR1 along the sizes the card supports until the layout fits (default); fit_auto=0 fails instead");
 
-/* Where the top window may look. 0 = whatever the host bridge window gives us. */
+/*
+ * Where the top window may look. 0 = whatever the host bridge window gives us.
+ * A BIOS that gave the box no 64-bit window at all leaves the module with
+ * nothing to read that from, so both ends have to be given together then.
+ */
 static ullong top_start;
 module_param(top_start, ullong, 0444);
-MODULE_PARM_DESC(top_start, "lowest address the top window may use (default: the host bridge prefetchable start)");
+MODULE_PARM_DESC(top_start, "lowest address the top window may use (default: the host bridge prefetchable start; required together with top_end when the firmware gave no 64-bit window)");
 
 static ullong top_end;
 module_param(top_end, ullong, 0444);
-MODULE_PARM_DESC(top_end, "highest address the top window may use (default: the host bridge prefetchable end)");
+MODULE_PARM_DESC(top_end, "highest address the top window may use (default: the host bridge prefetchable end; required together with top_start when the firmware gave no 64-bit window)");
 
 static ullong pcfg_offset = CMP_PCFG_OFFSET;
 module_param(pcfg_offset, ullong, 0444);
@@ -1776,6 +1780,21 @@ struct shim_target {
 	u64 bar1_start, bar3_start;
 };
 
+/*
+ * Who told us the range the layout may live in. The difference matters when
+ * something goes wrong: the first two are the firmware's own answer, the third
+ * is a range the operator asserted and the kernel never confirmed.
+ */
+enum shim_aperture {
+	APERTURE_HOST_BRIDGE,	/* the top window's parent, as the kernel filed it */
+	APERTURE_ROOT_BUS,	/* bus 00's own prefetchable window, reached around
+				 * a top window the kernel never inserted
+				 */
+	APERTURE_GIVEN,		/* top_start= / top_end=: this box has no 64-bit
+				 * window to be found and the operator named one
+				 */
+};
+
 struct shim_tree {
 	struct pci_bus *bus[SHIM_MAX_BUS];
 	int parent[SHIM_MAX_BUS];
@@ -1784,12 +1803,30 @@ struct shim_tree {
 	int ntargets;
 	struct pci_bus *top;
 	struct resource *top_res;	/* top->resource[2] */
-	struct resource *root_res;	/* the host bridge prefetchable window */
+	struct resource *root_res;	/* the aperture the layout goes inside,
+					 * always set once pick_aperture() is happy
+					 */
+	enum shim_aperture aperture;
 	u64 lo, hi;			/* what the user allows us to use */
 	struct shim_plan plan;
 	struct shim_range old_win[SHIM_MAX_BUS];	/* for the failure path */
 	int old_saved[SHIM_MAX_BUS];
 };
+
+/* How the summary line is to name the range the layout was built inside. */
+static const char *aperture_src(enum shim_aperture a)
+{
+	switch (a) {
+	case APERTURE_ROOT_BUS:
+		return "root bus prefetchable window";
+	case APERTURE_GIVEN:
+		return "range given by top_start/top_end";
+	default:
+		return "host bridge window";
+	}
+}
+
+static u64 asked_bytes(const struct shim_tree *t);
 
 static void tree_put(struct shim_tree *t)
 {
@@ -1877,6 +1914,129 @@ static int target_ladder(struct pci_dev *dev, u64 want, u64 *sizes, int max)
 			pci_name(dev), top >> 20, want >> 20);
 	}
 	return n;
+}
+
+/*
+ * The range the operator named when the firmware named none. Claimed from
+ * iomem_resource so that it shows up in /proc/iomem and so that a range
+ * overlapping System RAM or another driver's region is refused there instead of
+ * on the card. One module load makes at most one claim.
+ */
+static struct resource given_aperture;
+static bool given_aperture_claimed;
+/*
+ * Once a commit has put the windows in the tree and in the bridge registers,
+ * the claim has to outlive the module: dropping it at unload would let the
+ * allocator hand out a range the hardware is decoding. Only an attempt that
+ * never got that far is dropped.
+ */
+static bool given_aperture_keep;
+static const char given_aperture_name[] =
+	DRV_NAME " 64-bit MMIO from top_start/top_end";
+
+static int claim_given_aperture(struct shim_tree *t)
+{
+	u64 lo, hi;
+	int ret;
+
+	if (!top_start || !top_end) {
+		pr_err(DRV_NAME ": no 64-bit window to work inside: %s's prefetchable window has no parent and bus %02x has none either, so the firmware gave this box no 64-bit MMIO at all. The cards ask for %llu MiB; either give the chipset that much 64-bit decoding (Above 4G Decoding, MMIOH base and size) or name a range you know it decodes with top_start= and top_end= together\n",
+		       pci_name(t->top->self),
+		       t->top->parent ? t->top->parent->number : 0,
+		       asked_bytes(t) >> 20);
+		return -ENODEV;
+	}
+	lo = top_start;
+	hi = top_end;
+	if (hi <= lo) {
+		pr_err(DRV_NAME ": top_start=%#llx is not below top_end=%#llx\n",
+		       lo, hi);
+		return -ERANGE;
+	}
+
+	if (!given_aperture_claimed) {
+		given_aperture.name = given_aperture_name;
+		given_aperture.start = lo;
+		given_aperture.end = hi;
+		given_aperture.flags = IORESOURCE_MEM | IORESOURCE_PREFETCH;
+		ret = request_resource(&iomem_resource, &given_aperture);
+		if (ret) {
+			pr_err(DRV_NAME ": %#llx-%#llx is not free in the system memory map (%d): something else owns it, top_start/top_end have to move\n",
+			       lo, hi, ret);
+			return ret;
+		}
+		given_aperture_claimed = true;
+		pr_info(DRV_NAME ": claimed %#llx-%#llx from the system memory map\n",
+			lo, hi);
+	}
+
+	t->root_res = &given_aperture;
+	t->aperture = APERTURE_GIVEN;
+	t->lo = lo;
+	t->hi = hi;
+	/*
+	 * Honest about what this does and does not prove: the claim above says
+	 * nothing RAM-shaped lives in the range, it does not say the chipset
+	 * decodes it. A bridge window that decodes nothing is not an error the
+	 * CPU side sees - the accesses simply never answer.
+	 */
+	pr_warn(DRV_NAME ": laying out inside %#llx-%#llx because you said so: nothing in the kernel confirms the chipset decodes it, and the other root ports' 64-bit apertures are unknown to us too, so nothing keeps them out of the way\n",
+		lo, hi);
+	return 0;
+}
+
+/*
+ * Find the range the layout may live in, and put it in t->lo .. t->hi.
+ *
+ * Normally this is the window the host bridge gave the top bridge: the kernel
+ * filed that window under the host bridge's own prefetchable resource, so
+ * following its parent pointer lands on the range the chipset is known to
+ * decode. The pointer can be missing two ways, and they want different answers.
+ *
+ *  - The window is there but was never inserted, because its insert collided or
+ *    the core saw no reason to file it. The root bus's own prefetchable resource
+ *    still describes the firmware aperture, so reach it that way instead.
+ *
+ *  - The firmware gave the box no 64-bit MMIO to be found: with "Above 4G
+ *    Decoding" off, or an MMIOH aperture too small for these cards, the root bus
+ *    ends up with 32-bit windows only and the kernel has nothing to hand us. No
+ *    amount of looking in the kernel will invent that range, so only the
+ *    operator can name it - which is what top_start= and top_end= are for.
+ *
+ * Refusing is one thing, disappearing is another: this returns an error and the
+ * caller stays loaded so the reason can be read back. The commit path inserts
+ * the top window under t->root_res, so no path that reaches it may leave that
+ * pointer null.
+ */
+static int pick_aperture(struct shim_tree *t)
+{
+	struct resource *root;
+
+	t->aperture = APERTURE_HOST_BRIDGE;
+	t->root_res = t->top_res->parent;
+	if (!t->root_res) {
+		root = t->top->parent ? t->top->parent->resource[2] : NULL;
+		if (!root || !resource_size(root) ||
+		    !(root->flags & IORESOURCE_PREFETCH) ||
+		    (root->flags & IORESOURCE_UNSET))
+			return claim_given_aperture(t);
+		t->root_res = root;
+		t->aperture = APERTURE_ROOT_BUS;
+		pr_warn(DRV_NAME ": %s prefetchable window %#llx-%#llx is not in the resource tree, working inside bus %02x's prefetchable window instead\n",
+			pci_name(t->top->self), (u64)t->top_res->start,
+			(u64)t->top_res->end, t->top->parent->number);
+	}
+
+	t->lo = top_start ? top_start : (u64)t->root_res->start;
+	t->hi = top_end ? top_end : (u64)t->root_res->end;
+	if (t->lo < (u64)t->root_res->start || t->hi > (u64)t->root_res->end ||
+	    t->hi <= t->lo) {
+		pr_err(DRV_NAME ": requested range %#llx-%#llx is not inside the %s %#llx-%#llx\n",
+		       t->lo, t->hi, aperture_src(t->aperture),
+		       (u64)t->root_res->start, (u64)t->root_res->end);
+		return -ERANGE;
+	}
+	return 0;
 }
 
 /*
@@ -2015,24 +2175,9 @@ static int collect_tree(struct shim_tree *t, bool do_commit)
 		ret = -ENODEV;
 		goto err;
 	}
-	t->root_res = t->top_res->parent;
-	if (!t->root_res) {
-		pr_err(DRV_NAME ": %s prefetchable window has no parent\n",
-		       pci_name(t->top->self));
-		ret = -ENODEV;
+	ret = pick_aperture(t);
+	if (ret)
 		goto err;
-	}
-
-	t->lo = top_start ? top_start : (u64)t->root_res->start;
-	t->hi = top_end ? top_end : (u64)t->root_res->end;
-	if (t->lo < (u64)t->root_res->start || t->hi > (u64)t->root_res->end ||
-	    t->hi <= t->lo) {
-		pr_err(DRV_NAME ": requested range %#llx-%#llx is not inside the host bridge window %#llx-%#llx\n",
-		       t->lo, t->hi, (u64)t->root_res->start,
-		       (u64)t->root_res->end);
-		ret = -ERANGE;
-		goto err;
-	}
 
 	/* parents before children, which the packer insists on */
 	for (i = 1; i < t->nbuses; i++) {
@@ -2055,8 +2200,9 @@ static int collect_tree(struct shim_tree *t, bool do_commit)
 			t->bus[i]->number, i, t->parent[i],
 			t->bus[i]->self ? pci_name(t->bus[i]->self) : "host bridge");
 	}
-	pr_info(DRV_NAME ": %d target(s), %d bridge window(s), host bridge window %#llx-%#llx, usable %#llx-%#llx\n",
-		t->ntargets, t->nbuses, (u64)t->root_res->start,
+	pr_info(DRV_NAME ": %d target(s), %d bridge window(s), %s %#llx-%#llx, usable %#llx-%#llx\n",
+		t->ntargets, t->nbuses, aperture_src(t->aperture),
+		(u64)t->root_res->start,
 		(u64)t->root_res->end, t->lo, t->hi);
 	return 0;
 
@@ -2372,16 +2518,59 @@ static int pin_one_bar(struct pci_dev *dev, int resno, u64 start)
 	return 0;
 }
 
+/* What a BAR register answers right now, decoded out of its type bits. */
+static int read_bar64(struct pci_dev *dev, int resno, u64 *start)
+{
+	u32 lo = 0, hi = 0;
+	int off = PCI_BASE_ADDRESS_0 + resno * 4;
+
+	if (pci_read_config_dword(dev, off, &lo) ||
+	    pci_read_config_dword(dev, off + 4, &hi))
+		return -EIO;
+	*start = ((u64)hi << 32) | (lo & PCI_BASE_ADDRESS_MEM_MASK);
+	return 0;
+}
+
 static int pin_bar_pair(struct pci_dev *dev, u64 bar1, u64 bar3)
 {
+	u64 want1 = (u64)dev->resource[1].start;
+	u64 want3 = (u64)dev->resource[3].start;
 	int ret;
 
-	write_bar64(dev, 1, bar1);
-	ret = pin_one_bar(dev, 1, bar1);
+	/*
+	 * The resource tree is what the driver maps, and pin_resource() put the
+	 * plan there in step 5, so the tree is what the register has to agree
+	 * with. Write the tree's address and only compare the caller's against
+	 * it. Reading the register back against the argument, which is what this
+	 * used to do through pin_one_bar, proves the write landed but is happy
+	 * to confirm whatever the caller got wrong: one build handed over the
+	 * BAR3 *size* where its address belonged, the register read back
+	 * exactly the value it had been given, every log line looked fine, and
+	 * the card decoded its BAR3 32 MiB inside system RAM while the driver
+	 * mapped the window where the tree said it was. The first driver probe
+	 * then died in kbusVerifyBar2, whose virtual-BAR2 test writes through
+	 * that window: the writes reached nothing, the BAR0 readback came up
+	 * zero, and every retry after it tripped over the WPR2 the abandoned
+	 * first attempt had left up.
+	 */
+	if (!want1 || (bar3 && !want3)) {
+		pr_err(DRV_NAME ": %s: BAR%s has no address in the resource tree, refusing to write one\n",
+		       pci_name(dev), !want1 ? "1" : "3");
+		return -EINVAL;
+	}
+	if (bar1 != want1)
+		pr_warn(DRV_NAME ": %s: asked for BAR1 at %#llx, the tree says %#llx: following the tree\n",
+			pci_name(dev), bar1, want1);
+	if (bar3 && bar3 != want3)
+		pr_warn(DRV_NAME ": %s: asked for BAR3 at %#llx, the tree says %#llx: following the tree\n",
+			pci_name(dev), bar3, want3);
+
+	write_bar64(dev, 1, want1);
+	ret = pin_one_bar(dev, 1, want1);
 	if (bar3) {
-		write_bar64(dev, 3, bar3);
+		write_bar64(dev, 3, want3);
 		if (!ret)
-			ret = pin_one_bar(dev, 3, bar3);
+			ret = pin_one_bar(dev, 3, want3);
 	}
 	return ret;
 }
@@ -2822,7 +3011,7 @@ static int apply5(bool do_commit)
 	for (i = 0; i < t.ntargets; i++) {
 		struct shim_target *tg = &t.tg[i];
 
-		ret = pin_bar_pair(tg->pdev, tg->bar1_start, tg->bar3);
+		ret = pin_bar_pair(tg->pdev, tg->bar1_start, tg->bar3_start);
 		if (ret)
 			goto out;
 	}
@@ -2845,17 +3034,43 @@ static int apply5(bool do_commit)
 	/* 9. decode on and verify */
 	for (i = 0; i < t.ntargets; i++) {
 		struct shim_target *tg = &t.tg[i];
+		u64 reg1 = 0, reg3 = 0;
+		u64 tree1 = (u64)tg->pdev->resource[1].start;
+		u64 tree3 = (u64)tg->pdev->resource[3].start;
 		u16 cmd = 0;
 
 		gpu_decode(tg->pdev, true);
 		pci_read_config_word(tg->pdev, PCI_COMMAND, &cmd);
-		pr_info(DRV_NAME ": verify %s BAR1 %#llx-%#llx flags %#lx BAR3 %#llx-%#llx cmd %#x\n",
+		if (read_bar64(tg->pdev, 1, &reg1) ||
+		    (tg->bar3 && read_bar64(tg->pdev, 3, &reg3))) {
+			pr_err(DRV_NAME ": %s: cannot read BAR1/BAR3 back from config space\n",
+			       pci_name(tg->pdev));
+			ret = -EIO;
+			goto out;
+		}
+		/*
+		 * Three-way, not two: the register has to agree with the tree,
+		 * because the tree is what the driver maps. Comparing a BAR only
+		 * with the value just handed to the writer cannot tell a wrong
+		 * address from a right one, and a card that decodes something
+		 * other than its resource answers every driver read with zero.
+		 */
+		if (reg1 != tree1 || (tg->bar3 && reg3 != tree3)) {
+			pr_err(DRV_NAME ": verify %s: decodes BAR1 %#llx BAR3 %#llx, the tree says %#llx %#llx\n",
+			       pci_name(tg->pdev), reg1, reg3, tree1, tree3);
+			pr_err(DRV_NAME ": %s: a driver would map the tree and the card would answer the register; the gap between them reads as zero\n",
+			       pci_name(tg->pdev));
+			ret = -EIO;
+			goto out;
+		}
+		pr_info(DRV_NAME ": verify %s BAR1 %#llx-%#llx reg %#llx flags %#lx BAR3 %#llx-%#llx reg %#llx cmd %#x\n",
 			pci_name(tg->pdev),
 			(u64)tg->pdev->resource[1].start,
 			(u64)tg->pdev->resource[1].end,
+			reg1,
 			tg->pdev->resource[1].flags,
 			(u64)tg->pdev->resource[3].start,
-			(u64)tg->pdev->resource[3].end, cmd);
+			(u64)tg->pdev->resource[3].end, reg3, cmd);
 	}
 	if (!ret)
 		ret = check_bridge_windows(&t);
@@ -2866,6 +3081,8 @@ out:
 	 */
 	if (ret && do_commit && stage)
 		restore_windows(&t);
+	if (!ret && do_commit)
+		given_aperture_keep = true;
 	tree_put(&t);
 	return ret;
 }
@@ -2935,8 +3152,24 @@ static int __init cmp_rebar_shim_init(void)
 		return -EINVAL;
 	}
 
-	if (mode == 5)
-		return apply5(commit);
+	if (mode == 5) {
+		int ret = apply5(commit);
+
+		/*
+		 * A layout that did not close is a fact about the machine, not
+		 * about the module, and none of the paths that get here wrote
+		 * anything: stay loaded so the parameters under
+		 * /sys/module/cmp_rebar_shim, scripts/verify.sh and the operator
+		 * can still see what was asked for, and so a fix can be tried
+		 * with rmmod + insmod instead of a reboot. A parameter that does
+		 * not make sense is the operator's own mistake, fails insmod
+		 * above this point, and stays a failure.
+		 */
+		if (ret)
+			pr_err(DRV_NAME ": %s applied nothing (%d), staying loaded; the lines above say why\n",
+			       commit ? "commit" : "dry run", ret);
+		return 0;
+	}
 
 	if (mode == 4)
 		return fix_a100_flags();
@@ -2976,6 +3209,12 @@ static int __init cmp_rebar_shim_init(void)
 
 static void __exit cmp_rebar_shim_exit(void)
 {
+	/* The aperture we were told to use, if we ever filed it; nothing was
+	 * written to hardware under it unless commit=1 said so, and the windows
+	 * under it went back or were never inserted.
+	 */
+	if (given_aperture_claimed && !given_aperture_keep)
+		release_resource(&given_aperture);
 	pr_info(DRV_NAME ": unloaded\n");
 }
 

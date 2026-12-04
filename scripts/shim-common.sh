@@ -109,6 +109,23 @@ pci_bar() {
     printf '%d %d %d\n' "$((s))" "$((e))" "$((e - s + 1))"
 }
 
+# What the BAR register itself answers, as a decimal address with the type bits
+# masked off. The resource file is the kernel's copy of a BAR and a driver maps
+# that copy, so a register that disagrees with it means nothing decodes the
+# address the driver was told to use, and every read there comes up zero - a
+# build that handed the BAR3 *size* to the code that writes the BAR3 *address*
+# looked entirely healthy, because everything comparing the two read the tree.
+# The config file is raw and is readable even while a driver owns the BAR, which
+# is the whole reason not to use setpci and stay dependent on pciutils.
+pci_bar_reg() {
+    local dir="$1" bar="$2" off=$(( 0x10 + $2 * 4 )) lo hi
+    [ -r "$dir/config" ] || return 2
+    lo="$(dd if="$dir/config" bs=1 skip="$off" count=4 2>/dev/null | od -An -tx4 | tr -d ' \n')"
+    hi="$(dd if="$dir/config" bs=1 skip=$(( off + 4 )) count=4 2>/dev/null | od -An -tx4 | tr -d ' \n')"
+    [ -n "$lo" ] && [ -n "$hi" ] || return 2
+    printf '%d\n' "$(( (0x$hi << 32) | (0x$lo & 0xfffffff0) ))"
+}
+
 # What the module asked for, in bytes.
 shim_init_expected() {
     SHIM_MODE="$(param mode 0)"
