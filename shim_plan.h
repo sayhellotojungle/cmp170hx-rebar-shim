@@ -161,6 +161,64 @@ static inline shim_u64 shim_align_down(shim_u64 v, shim_u64 a)
 	return v & ~(a - 1);
 }
 
+/* ------------------------------------------------------------------ */
+/* The bridge prefetchable window registers, in and out.                 */
+/*                                                                       */
+/* A 64-bit prefetchable window is spread over four registers: the base  */
+/* and limit words hold bits 31:20 of the two addresses in their upper   */
+/* twelve bits - bits 3:1 of the base word are the range type, bit 0 is  */
+/* reserved, and the limit word's low four are ignored - while the two   */
+/* upper dwords hold bits 63:32. The low 20 bits of a window address are  */
+/* not stored anywhere: they are hardwired zero, which is what makes     */
+/* SHIM_WIN_GRAN the packer's granularity.                              */
+/*                                                                       */
+/* Both directions live here because reading a window back from the upper */
+/* dwords alone was tried, and it is wrong whenever a window does not     */
+/* start on a 4 GiB boundary: the four registers of the packed window     */
+/* 0x1ffe000000-0x7fffffffff on the test box are base=0xfe04,             */
+/* base_upper=0x1f, limit=0xfff0, limit_upper=0x7f, and an upper-only     */
+/* read returns 0x1f00000000-0x7000000000 - the hardware had accepted the */
+/* write exactly, and the module rejected its own plan and rolled back.   */
+/* Encode and decode therefore have to be one pair, tested as a pair.    */
+/* ------------------------------------------------------------------ */
+
+#define SHIM_PREF_ADDR_MASK	0xfff0u	/* the address bits of a base/limit word */
+#define SHIM_PREF_TYPE_64	0x0004u	/* the base word's range type: 64-bit window */
+#define SHIM_PREF_ADDR_SHIFT	16	/* word bits 15:4 hold address bits 31:20 */
+
+static inline void shim_pref_window_encode(shim_u64 start, shim_u64 end,
+					    unsigned *base_w, unsigned *limit_w,
+					    shim_u64 *base_u, shim_u64 *limit_u)
+{
+	*base_w = (unsigned)(((start >> SHIM_PREF_ADDR_SHIFT) &
+			      SHIM_PREF_ADDR_MASK) | SHIM_PREF_TYPE_64);
+	*limit_w = (unsigned)((end >> SHIM_PREF_ADDR_SHIFT) & SHIM_PREF_ADDR_MASK);
+	*base_u = start >> 32;
+	*limit_u = end >> 32;
+}
+
+static inline void shim_pref_window_decode(unsigned base_w, shim_u64 base_u,
+					   unsigned limit_w, shim_u64 limit_u,
+					   shim_u64 *start, shim_u64 *end)
+{
+	*start = (base_u << 32) |
+		 ((shim_u64)(base_w & SHIM_PREF_ADDR_MASK) << SHIM_PREF_ADDR_SHIFT);
+	*end = (limit_u << 32) |
+	       ((shim_u64)(limit_w & SHIM_PREF_ADDR_MASK) << SHIM_PREF_ADDR_SHIFT) |
+	       (SHIM_WIN_GRAN - 1);
+}
+
+/* Can a window be given to a bridge at all? Twelve address bits plus two upper
+ * dwords only say where a window begins and ends to the megabyte, so a plan whose
+ * edges are anywhere else cannot be written, and must not be attempted.
+ */
+static inline int shim_pref_window_representable(shim_u64 start, shim_u64 end)
+{
+	return (start & (SHIM_WIN_GRAN - 1)) == 0 &&
+	       (end & (SHIM_WIN_GRAN - 1)) == (SHIM_WIN_GRAN - 1) &&
+	       end > start;
+}
+
 static inline int shim_overlap(struct shim_range a, struct shim_range b)
 {
 	return a.end >= b.start && b.end >= a.start;

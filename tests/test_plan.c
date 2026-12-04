@@ -921,6 +921,78 @@ static void test_range_helpers(void)
  * window keeps its address, and the 32-bit prefetch window of a port with no
  * GPU behind it, which the module drops before calling (see add_avoid).
  */
+/*
+ * The four registers a bridge window is made of. Read back from the first
+ * committed boot on the production box: the module wrote 0x1ffe000000-
+ * 0x7fffffffff into 00:01.1, the registers held the quartet below, lspci agreed
+ * with the plan - and the module's own read-back looked only at the two upper
+ * dwords, saw 0x1f00000000, declared the write had failed, and rolled back a
+ * layout that had worked on nine bridges at once. Anything the module checks
+ * against hardware therefore goes through this pair, in both directions.
+ */
+static void test_pref_window_regs(void)
+{
+	static const shim_u64 box_wins[][2] = {
+		{ 0x1ffe000000ULL, 0x7fffffffffULL },	/* the top, as the box got it */
+		{ 0x1ffe000000ULL, 0x6001ffffffULL },
+		{ 0x1ffe000000ULL, 0x3fffffffffULL },
+		{ 0x4000000000ULL, 0x6001ffffffULL },
+		{ 0x6ffe000000ULL, 0x7fffffffffULL },
+		{ 0x2000000000ULL, 0x6003ffffffULL },	/* what the firmware left */
+		{ 0x7ff8000000ULL, 0x7ffdffffffULL },
+		{ 0ULL, MiB - 1 },			/* the smallest there is */
+	};
+	unsigned bw, lw;
+	shim_u64 bu, lu, start, end;
+	int i;
+
+	printf("the bridge window registers\n");
+
+	/* the quartet the box actually held, decoded */
+	shim_pref_window_decode(0xfe04, 0x1f, 0xfff0, 0x7f, &start, &end);
+	CHECK(start == 0x1ffe000000ULL && end == 0x7fffffffffULL,
+	      "the registers the box left behind decode to the plan, got %#llx-%#llx",
+	      start, end);
+	/* and the reason the old check could not see it: the two upper dwords are
+	 * the window with its low 32 bits missing, which is only the window when
+	 * the window happens to start on a 4 GiB boundary - as every window the
+	 * fixed layout used did, and as no window the packer makes need be
+	 */
+	CHECK(((shim_u64)0x1f << 32) == 0x1f00000000ULL,
+	      "an upper-only read of it is 0x1f00000000, the number in the log");
+	CHECK(((shim_u64)0x1f << 32) != 0x1ffe000000ULL,
+	      "which is not the address that was written");
+	/* a window on a 4 GiB boundary is the one case the two agree on */
+	shim_pref_window_decode(0x0004, 0x40, 0x03f0, 0x60, &start, &end);
+	CHECK(start == 0x4000000000ULL && end == 0x6003ffffffULL,
+	      "the firmware's own window decodes correctly, got %#llx-%#llx",
+	      start, end);
+
+	for (i = 0; i < ARRAY_SIZE(box_wins); i++) {
+		shim_pref_window_encode(box_wins[i][0], box_wins[i][1],
+					&bw, &lw, &bu, &lu);
+		shim_pref_window_decode(bw, bu, lw, lu, &start, &end);
+		CHECK(start == box_wins[i][0] && end == box_wins[i][1],
+		      "window %#llx-%#llx does not survive the registers, back as %#llx-%#llx",
+		      box_wins[i][0], box_wins[i][1], start, end);
+		CHECK(shim_pref_window_representable(box_wins[i][0], box_wins[i][1]),
+		      "a window the box really uses was refused as unwritable");
+		/* the type bits and the reserved bit are not address, whatever
+		 * the read-back does with them */
+		CHECK((bw & 0x000f) == SHIM_PREF_TYPE_64 && (lw & 0x000f) == 0,
+		      "window %#llx-%#llx wrote %04x/%04x into the base/limit words",
+		      box_wins[i][0], box_wins[i][1], bw, lw);
+	}
+
+	CHECK(!shim_pref_window_representable(0x1ffe000000ULL + 4096,
+					      0x7fffffffffULL),
+	      "a window that starts off the megabyte grid cannot be written");
+	CHECK(!shim_pref_window_representable(0x1ffe000000ULL, 0x7ffffffffeULL),
+	      "nor one that ends short of the megabyte grid");
+	CHECK(!shim_pref_window_representable(0x1ffe000000ULL, 0x1ffe000000ULL),
+	      "nor an empty one");
+}
+
 static void test_prod_box_constrained(void)
 {
 	static const struct shim_bus_req buses[] = {
@@ -975,6 +1047,25 @@ static void test_prod_box_constrained(void)
 	      "the CMP leaf window %#llx-%#llx dropped the port at %#llx",
 	      p.wins[8].range.start, p.wins[8].range.end, keep_start);
 
+	/* Every window the packer produced has to survive the four registers a
+	 * bridge window is written into. This is the comparison the module then
+	 * makes against the hardware - and the one it got wrong on the box's first
+	 * committed boot, on nine bridges at once.
+	 */
+	for (i = 0; i < nbuses; i++) {
+		unsigned bw, lw;
+		shim_u64 bu, lu, s, e;
+
+		if (!p.wins[i].used)
+			continue;
+		shim_pref_window_encode(p.wins[i].range.start, p.wins[i].range.end,
+					&bw, &lw, &bu, &lu);
+		shim_pref_window_decode(bw, bu, lw, lu, &s, &e);
+		CHECK(s == p.wins[i].range.start && e == p.wins[i].range.end,
+		      "bus %02x window %#llx-%#llx cannot be written to a bridge, it reads back %#llx-%#llx",
+		      buses[i].id, p.wins[i].range.start, p.wins[i].range.end, s, e);
+	}
+
 	/* The 32-bit window below the aperture: impossible to reach over, and
 	 * the reason add_avoid() must not hand it to the packer at all.
 	 */
@@ -1011,6 +1102,7 @@ int main(void)
 	test_unmoved_subtree();
 	test_foreign_hole();
 	test_range_helpers();
+	test_pref_window_regs();
 	test_two_on_one_port();
 	test_impossible();
 

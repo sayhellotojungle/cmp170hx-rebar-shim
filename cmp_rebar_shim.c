@@ -1696,15 +1696,35 @@ static void write_bridge_mem_window(struct pci_dev *bridge, u64 start,
 static void write_bridge_pref_window(struct pci_dev *bridge, u64 start,
 				     u64 end)
 {
-	pci_write_config_word(bridge, PCI_PREF_MEMORY_BASE,
-			      (u16)(((u32)(start >> 20) << 4) |
-				    PCI_PREF_RANGE_TYPE_64));
-	pci_write_config_word(bridge, PCI_PREF_MEMORY_LIMIT,
-			      (u16)((u32)(end >> 20) << 4));
-	pci_write_config_dword(bridge, PCI_PREF_BASE_UPPER32,
-			       (u32)(start >> 32));
-	pci_write_config_dword(bridge, PCI_PREF_LIMIT_UPPER32,
-			       (u32)(end >> 32));
+	unsigned base_w, limit_w;
+	u64 base_u, limit_u;
+
+	/* the same pair of functions the read-back uses, so that what is written
+	 * and what is checked cannot drift apart again */
+	shim_pref_window_encode(start, end, &base_w, &limit_w, &base_u, &limit_u);
+	pci_write_config_word(bridge, PCI_PREF_MEMORY_BASE, (u16)base_w);
+	pci_write_config_word(bridge, PCI_PREF_MEMORY_LIMIT, (u16)limit_w);
+	pci_write_config_dword(bridge, PCI_PREF_BASE_UPPER32, (u32)base_u);
+	pci_write_config_dword(bridge, PCI_PREF_LIMIT_UPPER32, (u32)limit_u);
+}
+
+/* The window a bridge decodes, from all four of its registers. See
+ * shim_pref_window_decode(): the two upper dwords are not the window, they are
+ * half of it.
+ */
+static int read_bridge_pref_window(struct pci_dev *bridge, u64 *start, u64 *end)
+{
+	u16 base_w = 0, limit_w = 0;
+	u32 base_u = 0, limit_u = 0;
+
+	if (pci_read_config_word(bridge, PCI_PREF_MEMORY_BASE, &base_w) ||
+	    pci_read_config_word(bridge, PCI_PREF_MEMORY_LIMIT, &limit_w) ||
+	    pci_read_config_dword(bridge, PCI_PREF_BASE_UPPER32, &base_u) ||
+	    pci_read_config_dword(bridge, PCI_PREF_LIMIT_UPPER32, &limit_u))
+		return -EIO;
+	shim_pref_window_decode(base_w, (u64)base_u, limit_w, (u64)limit_u,
+				start, end);
+	return 0;
 }
 
 static void write_bar64(struct pci_dev *dev, int resno, u64 start)
@@ -2251,9 +2271,9 @@ static int check_plan(struct shim_tree *t)
 
 		if (!p->wins[i].used)
 			continue;
-		if (p->wins[i].range.start % SHIM_WIN_GRAN ||
-		    (p->wins[i].range.end + 1) % SHIM_WIN_GRAN) {
-			pr_err(DRV_NAME ": window %s %#llx-%#llx is not %llu MiB granular\n",
+		if (!shim_pref_window_representable(p->wins[i].range.start,
+						    p->wins[i].range.end)) {
+			pr_err(DRV_NAME ": window %s %#llx-%#llx is not %llu MiB granular, so the bridge registers cannot hold it\n",
 			       pci_name(t->bus[i]->self),
 			       p->wins[i].range.start, p->wins[i].range.end,
 			       (u64)SHIM_WIN_GRAN >> 20);
@@ -2372,20 +2392,19 @@ static int check_bridge_windows(struct shim_tree *t)
 
 	for (i = 0; i < t->nbuses; i++) {
 		struct pci_dev *bridge = t->bus[i]->self;
-		u32 base, limit;
+		u64 start = 0, end = 0;
 
 		if (!bridge || !t->plan.wins[i].used)
 			continue;
-		if (pci_read_config_dword(bridge, PCI_PREF_BASE_UPPER32, &base))
+		if (read_bridge_pref_window(bridge, &start, &end)) {
+			pr_err(DRV_NAME ": %s pref window unreadable\n",
+			       pci_name(bridge));
 			return -EIO;
-		if (pci_read_config_dword(bridge, PCI_PREF_LIMIT_UPPER32, &limit))
-			return -EIO;
-		if ((u64)base << 32 != t->plan.wins[i].range.start ||
-		    ((u64)(limit & 0xfffffff0ULL) << 32) + 0xfffff !=
-		    t->plan.wins[i].range.end) {
-			pr_err(DRV_NAME ": %s pref window reads %llx-%llx, wanted %#llx-%#llx\n",
-			       pci_name(bridge), (u64)base << 32,
-			       (u64)(limit & 0xfffffff0ULL) << 32,
+		}
+		if (start != t->plan.wins[i].range.start ||
+		    end != t->plan.wins[i].range.end) {
+			pr_err(DRV_NAME ": %s pref window reads %#llx-%#llx, wanted %#llx-%#llx\n",
+			       pci_name(bridge), start, end,
 			       t->plan.wins[i].range.start,
 			       t->plan.wins[i].range.end);
 			ret = -EIO;
@@ -2418,33 +2437,76 @@ static int refuse_bound(struct shim_tree *t)
  * Put back the windows we detached, so that a failure halfway through leaves
  * the tree decoding what it decoded before instead of nothing. Best effort: the
  * registers are rewritten from what the resource tree said on the way in.
+ *
+ * The resource and the register have to be put back together. An earlier version
+ * restored the registers and re-attached the resource only if it had come
+ * unattached - and after a failed commit it always was attached, holding the
+ * *plan's* window from step 4. The tree then described one layout and the
+ * hardware another, and whatever later reprogrammed a bridge from the tree put
+ * the failed plan back into the registers. That is how the machine was found
+ * after its first committed boot: the rollback said it had rolled back, and the
+ * windows it had "restored" were the ones it had just rejected.
+ *
+ * So: take the whole subtree off first, then re-attach parents before children
+ * (a child's old window need not sit inside its parent's new one, and attaching
+ * in the other order would fail for a reason that has nothing to do with the
+ * child), then write the same values into the hardware, then read them back and
+ * say so if they are not what was written. A rollback that does not hold is the
+ * one thing here that must not be silent.
  */
 static void restore_windows(struct shim_tree *t)
 {
-	int i;
+	struct resource *r;
+	u64 start, end;
+	int i, bad = 0;
 
 	pr_warn(DRV_NAME ": rolling the prefetchable windows back\n");
-	for (i = t->nbuses - 1; i >= 0; i--) {
-		struct resource *r = t->bus[i]->resource[2], *parent;
 
+	for (i = t->nbuses - 1; i >= 0; i--) {
+		r = t->bus[i]->resource[2];
 		if (!t->old_saved[i] || !r)
 			continue;
-		if (!r->parent) {
-			r->start = t->old_win[i].start;
-			r->end = t->old_win[i].end;
-			parent = (i == 0) ? t->root_res
-					  : t->bus[t->parent[i]]->resource[2];
-			if (request_resource(parent, r))
-				pr_warn(DRV_NAME ": bus %02x window %#llx-%#llx could not be re-attached\n",
-					t->bus[i]->number,
-					t->old_win[i].start,
-					t->old_win[i].end);
-		}
+		if (r->parent)
+			release_resource(r);
+		r->start = t->old_win[i].start;
+		r->end = t->old_win[i].end;
+	}
+
+	for (i = 0; i < t->nbuses; i++) {
+		struct resource *parent;
+
+		r = t->bus[i]->resource[2];
+		if (!t->old_saved[i] || !r)
+			continue;
+		parent = (i == 0) ? t->root_res
+				  : t->bus[t->parent[i]]->resource[2];
+		if (request_resource(parent, r))
+			pr_warn(DRV_NAME ": bus %02x window %#llx-%#llx could not be re-attached\n",
+				t->bus[i]->number,
+				t->old_win[i].start, t->old_win[i].end);
 		if (t->bus[i]->self && t->old_win[i].end > t->old_win[i].start)
 			write_bridge_pref_window(t->bus[i]->self,
 						 t->old_win[i].start,
 						 t->old_win[i].end);
 	}
+
+	for (i = 0; i < t->nbuses; i++) {
+		if (!t->old_saved[i] || !t->bus[i]->self)
+			continue;
+		if (t->old_win[i].end <= t->old_win[i].start)
+			continue;
+		if (read_bridge_pref_window(t->bus[i]->self, &start, &end) ||
+		    start != t->old_win[i].start || end != t->old_win[i].end) {
+			pr_err(DRV_NAME ": %s still decodes %#llx-%#llx after the rollback, wanted %#llx-%#llx\n",
+			       pci_name(t->bus[i]->self), start, end,
+			       t->old_win[i].start, t->old_win[i].end);
+			bad++;
+		}
+	}
+	if (bad)
+		pr_err(DRV_NAME ": %d window(s) did not come back; the tree and the hardware disagree, and this box wants a cold reboot\n",
+		       bad);
+
 	for (i = 0; i < t->ntargets; i++)
 		gpu_decode(t->tg[i].pdev, true);
 }
