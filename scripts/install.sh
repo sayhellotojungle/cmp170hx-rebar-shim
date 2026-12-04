@@ -98,8 +98,13 @@ if [ "${#OPTS[@]}" -gt 0 ]; then
         known="$(modinfo -P "$MOD" 2>/dev/null | sed -n 's/^parm: *\([^ :]*\):.*/\1/p' \
             | sort | tr '\n' ' ')" || known=""
         if [ -z "$known" ]; then
-            known="$(modinfo -F parm "$MOD" 2>/dev/null | tr ',' '\n' \
-                | sed 's/^ *//;s/ *$//' | sort | tr '\n' ' ')" || known=""
+            # kmod 30 (Debian 12) has no -P at all, and its -F parm prints the
+            # whole "name:description (type)" line: the name is everything up
+            # to the first colon. Splitting that line on commas instead, as an
+            # earlier version did, produced descriptions, so every genuine
+            # parameter looked unknown and --opt was refused for a valid name.
+            known="$(modinfo -F parm "$MOD" 2>/dev/null |
+                sed -n 's/^[[:space:]]*\([^ :]*\).*/\1/p' | sort | tr '\n' ' ')" || known=""
         fi
     fi
     for o in "${OPTS[@]}"; do
@@ -214,7 +219,20 @@ fi
 echo
 if command -v lsinitramfs >/dev/null 2>&1 \
    && [ -f "/boot/initrd.img-$KVER" ]; then
-    if lsinitramfs "/boot/initrd.img-$KVER" | grep -q 'cmp_rebar_shim.ko'; then
+    # update-initramfs is still putting the new image into place around the
+    # time it returns: reading it once, immediately, has reported a module that
+    # was certainly in there. Give it a few seconds before accusing somebody's
+    # bootloader, but do not wait forever over something this fast.
+    in_initramfs=""
+    for _ in 1 2 3 4 5; do
+        if lsinitramfs "/boot/initrd.img-$KVER" 2>/dev/null |
+               grep -q 'cmp_rebar_shim\.ko'; then
+            in_initramfs=1
+            break
+        fi
+        sleep 1
+    done
+    if [ -n "$in_initramfs" ]; then
         echo "initramfs check: OK (cmp_rebar_shim.ko present)"
     else
         echo "initramfs check: WARNING: module not found in /boot/initrd.img-$KVER" >&2

@@ -367,6 +367,36 @@ CHECK 0 "$?" "install.sh --no-commit" "boots the plan without writing it"
 bash "$T/scripts/install.sh" --dry-run --mode=0 --no-commit --no-initramfs > "$T/nc0" 2>&1
 CHECK 2 "$?" "install.sh --mode=0 --no-commit" "refused: mode 0 commits nothing anyway"
 
+# The production box runs kmod 30, whose modinfo has no -P. The -F parm
+# fallback prints "name:description (type)", so a parameter has to be
+# recognised from the text before the first colon: when it was split on
+# commas instead, --opt bar1_gib=64 was refused on that box as an unknown
+# parameter, which is the guard failing shut on the user.
+mkdir -p "$T/bin"
+cat > "$T/bin/modinfo" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+    -P) exit 2 ;;                                  # kmod 30: unknown option
+    -F) shift
+        [ "$1" = parm ] || exit 1
+        printf 'mode:0=probe, 1=apply through the PCI core (int)\n'
+        printf 'bar1_gib:BAR1 size wanted for each CMP, in GiB; 0 = the card advertises (ullong)\n'
+        printf 'fit_auto:step BAR1 down the sizes the card advertises (bool)\n'
+        ;;
+    *) printf 'filename:       (builtin)\n' ;;
+esac
+exit 0
+EOF
+chmod +x "$T/bin/modinfo"
+PATH="$T/bin:$PATH" bash "$T/scripts/install.sh" --dry-run --mode=5 \
+    --opt bar1_gib=64 --no-initramfs > "$T/kmod30" 2>&1
+CHECK 0 "$?" "install.sh --opt, modinfo without -P" "exit status"
+grep -q 'options cmp_rebar_shim mode=5 commit=1 bar1_gib=64' "$T/kmod30"
+CHECK 0 "$?" "install.sh --opt, modinfo without -P" "accepts a parameter the module really has"
+PATH="$T/bin:$PATH" bash "$T/scripts/install.sh" --dry-run --mode=5 \
+    --opt nosuchparam=1 --no-initramfs > "$T/kmod30bad" 2>&1
+CHECK 2 "$?" "install.sh --opt, modinfo without -P" "still refuses a parameter nobody has"
+
 echo
 echo "================================="
 echo "$checks checks, $failures failures"

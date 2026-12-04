@@ -61,10 +61,20 @@ since 2026-11-04, then rewrites what it does with the addresses.
   placement would have cost, so a new machine can be assessed without writing
   anything. On no plan it logs each card's size ladder, what the BARs weigh at
   the bottom of every ladder, and the widest block the reserved ranges leave.
-- New parameters: `bar1_gib`, `peer_bar1_gib`, `bar3_mib`, `top_start`,
-  `top_end`, `fit_auto`, `rebar_ctrl_off`, `pcfg_offset`, `pcfg_len`,
+- New parameters: `bar1_gib`, `peer_bar1_gib`, `bar1_min_gib`,
+  `peer_bar1_min_gib`, `bar3_mib`, `top_start`, `top_end`, `fit_auto`,
+  `rebar_ctrl_off`, `pcfg_offset`, `pcfg_len`,
   `read_mmio`. `scripts/install.sh --mode=N --opt KEY=VALUE` passes them, with
-  the names validated against the `.ko`.
+  the names validated against the `.ko`; `--no-commit` installs a mode but
+  leaves the box booting dry, which is the step the documentation tells you to
+  take before letting a machine be written at boot.
+- `scripts/install.sh` fixes found by installing on the second machine, where
+  they were invisible from a development box: kmod 30 has no `modinfo -P`, and
+  the `-F parm` fallback was parsing *descriptions* as parameter names, so the
+  validation refused a legitimate `--opt bar1_gib=64` on that box; and the
+  initramfs check read the image the moment `update-initramfs` had returned,
+  while it was still being put into place, and reported a module that was
+  certainly in there.
 - `mode=1` (the released behaviour: ReBAR resize plus the PCI core's allocator
   and the fixed 64 GiB top window) is deliberately unchanged, so the
   configuration that has been running keeps running.
@@ -73,7 +83,7 @@ since 2026-11-04, then rewrites what it does with the addresses.
   are, instead of against hard-coded addresses; `check_boot_logs.sh` is mode-
   aware; shared sysfs/dmesg/modprobe readers in `scripts/shim-common.sh` with
   file overrides so [`tests/test_scripts.sh`](../tests/test_scripts.sh) can test
-  them against a machine made of directories (33 checks, incl. that each failure
+  them against a machine made of directories (45 checks at 0.2.0, incl. that each failure
   mode reports the message that names it). `etc/cmp-rebar-shim.conf` documents
   every parameter.
 - Docs: the packing arithmetic, the two validated configurations, what each
