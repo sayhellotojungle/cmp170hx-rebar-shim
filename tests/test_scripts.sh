@@ -359,6 +359,14 @@ CHECK 0 "$?" "install.sh --dry-run mode=0" "exit status"
 grep -q 'options cmp_rebar_shim mode=0$' "$T/out0"
 CHECK 0 "$?" "install.sh --dry-run mode=0" "leaves commit= out of a probe-only boot"
 
+# the step between the probe and a committed boot: mode 5, printing only
+bash "$T/scripts/install.sh" --dry-run --mode=5 --no-commit --no-initramfs > "$T/nc" 2>&1
+CHECK 0 "$?" "install.sh --no-commit" "exit status"
+grep -q 'options cmp_rebar_shim mode=5 commit=0' "$T/nc"
+CHECK 0 "$?" "install.sh --no-commit" "boots the plan without writing it"
+bash "$T/scripts/install.sh" --dry-run --mode=0 --no-commit --no-initramfs > "$T/nc0" 2>&1
+CHECK 2 "$?" "install.sh --mode=0 --no-commit" "refused: mode 0 commits nothing anyway"
+
 echo
 echo "================================="
 echo "$checks checks, $failures failures"

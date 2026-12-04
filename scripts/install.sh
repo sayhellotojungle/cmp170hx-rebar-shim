@@ -12,15 +12,19 @@ set -euo pipefail
 
 DRY_RUN=0
 MODE=1
+NO_COMMIT=0
 OPTS=()
 
 usage() {
     cat >&2 <<EOF
-usage: $0 [--dry-run] [--mode=N] [--opt KEY=VALUE]... [--no-initramfs]
+usage: $0 [--dry-run] [--mode=N] [--opt KEY=VALUE]... [--no-commit] [--no-initramfs]
 
-  --mode=N   0 probe, 1 PCI core, 2/3/4 tests, 5 packed layout (default 1)
-  --opt      an extra module parameter, e.g. --opt bar1_gib=64; repeatable
-  --dry-run  show what would happen
+  --mode=N     0 probe, 1 PCI core, 2/3/4 tests, 5 packed layout (default 1)
+  --opt        an extra module parameter, e.g. --opt bar1_gib=64; repeatable
+  --no-commit  write commit=0 into the boot configuration: the box boots, the
+               shim works out and prints the layout, and no register is
+               written. This is the step before trusting a machine with 5.
+  --dry-run    show what would happen
   --no-initramfs  install the module and modprobe config only
 
 See etc/cmp-rebar-shim.conf for the parameters and docs/INSTALL.md.
@@ -32,6 +36,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run) DRY_RUN=1 ;;
         --no-initramfs) NO_INITRAMFS=1 ;;
+        --no-commit) NO_COMMIT=1 ;;
         --mode) MODE="${2:-}"; [ -n "$MODE" ] || usage; shift ;;
         --mode=*) MODE="${1#*=}" ;;
         --opt) OPTS+=("${2:-}"); [ -n "${2:-}" ] || usage; shift ;;
@@ -46,6 +51,13 @@ case "$MODE" in
     0|1|2|3|4|5) ;;
     *) echo "error: --mode=$MODE is not a mode this module knows (0..5)" >&2; exit 2 ;;
 esac
+
+if [ "$NO_COMMIT" = 1 ] && [ "$MODE" = "0" ]; then
+    # mode=0 never writes anything, so a commit flag next to it would be a
+    # second, contradictory way of saying the same thing
+    echo "error: --no-commit is meaningless with --mode=0, which commits nothing anyway" >&2
+    exit 2
+fi
 
 KVER="$(uname -r)"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -115,6 +127,8 @@ if [ "$MODE" = "0" ]; then
     # nothing to commit, and saying commit=1 next to a probe-only mode reads
     # like the box is being programmed when it is not
     OPT_LINE="mode=0"
+elif [ "$NO_COMMIT" = "1" ]; then
+    OPT_LINE="mode=$MODE commit=0"
 fi
 for o in ${OPTS[@]+"${OPTS[@]}"}; do
     OPT_LINE="$OPT_LINE $o"
@@ -220,6 +234,13 @@ if [ "$MODE" = "0" ]; then
     echo
     echo "mode=0 only looks: after the reboot, dmesg will show the layout the"
     echo "packer would have chosen and nothing else changes."
+fi
+
+if [ "$NO_COMMIT" = "1" ]; then
+    echo
+    echo "commit=0: the box will work the layout out at boot and print it, and"
+    echo "write no register. Read that plan with scripts/verify.sh, then install"
+    echo "again without --no-commit once the plan is the one you want."
 fi
 
 echo

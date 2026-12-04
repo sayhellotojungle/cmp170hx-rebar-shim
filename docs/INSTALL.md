@@ -73,14 +73,16 @@ sudo ./scripts/install.sh --mode=5
 |---|---|
 | `--mode=N` | what the module does at boot: 5 is the packed layout, 1 the released path, 0 the probe; default 1 |
 | `--opt KEY=VALUE` | an extra module parameter (`--opt bar1_gib=64`), repeatable |
+| `--no-commit` | boot with `commit=0`: the shim works the layout out and prints it, and writes nothing. The step between the probe and trusting a machine with `--mode=5` |
 | `--dry-run` | print the actions, change nothing (works unprivileged) |
 | `--no-initramfs` | module and modprobe config only, no `update-initramfs` |
 
 Which mode: `--mode=1` is the path the 3x-CMP box has been cold-booted with, and
 it needs the fixed top window starting at 64 GiB to be free. Use `--mode=5` when
-the cards are not all CMPs (`peer_devices`, `peer_bar1_gib`) or when that range
-is occupied - it searches the aperture the firmware left instead of assuming an
-address. Either way, read the `mode=0` probe first; see
+the cards are not all CMPs (`peer_devices` names them; each card's BAR1 size comes
+from its own ReBAR advertisement unless you name one with `peer_bar1_gib`) or when
+that range is occupied - it searches the aperture the firmware left instead of
+assuming an address. Either way, read the `mode=0` probe first; see
 [`docs/TESTED-CONFIG.md`](TESTED-CONFIG.md) for what has actually been booted.
 
 It writes:
