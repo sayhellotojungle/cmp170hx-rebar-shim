@@ -1,17 +1,45 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * cmp_rebar_shim - re-layout CMP 170HX BAR1 at runtime without touching the
- * kernel image or any distro prebuilt modules.
+ * cmp_rebar_shim - re-layout GPU BAR1/BAR3 and the PCIe windows in front of
+ * them at runtime, without touching the kernel image or any distro prebuilt
+ * module.
  *
- * Tested on 3x CMP 170HX behind a PEX88096; see docs/TESTED-CONFIG.md.
- * All sizes and register offsets are examples validated on that card/tree.
- * This module rewrites PCI windows and unlocks vendor registers; use at your
- * own risk.
+ * The point is the address space. A big prefetchable BAR has to start at an
+ * address aligned to its own size, and a bridge window has to contain
+ * everything behind it, so putting BAR3 end to end behind BAR1 costs two
+ * alignment steps per card: 32 MiB of real demand paid for with a whole BAR1
+ * slot. Servers have aperture to spare; a consumer host bridge often does not,
+ * and that is exactly where the resize fails. The packer in shim_plan.h puts
+ * BAR3 into the alignment gap BAR1 leaves anyway, works around the ranges the
+ * firmware already gave somebody else, and walks BAR1 down the sizes the card
+ * supports when the aperture still disagrees.
  *
- * mode=0 (default): read-only probe. Changes nothing.
- * mode=2:           in-memory resource test only. Allocates a dummy window
- *                   from the root bus and releases it; no hardware access.
- * mode=1:           apply. Dry-run unless commit=1 is also given.
+ * Which cards are there, how many, and where they hang is discovered at load
+ * time: nothing here is keyed to a bus number or a card count.
+ *
+ * Tested on 3x CMP 170HX behind a PEX88096, and on a mixed tree of 2x A100
+ * plus 1x CMP 170HX; see docs/TESTED-CONFIG.md. The register offsets are the
+ * TU102/GA100 examples validated there - verify them on your own hardware
+ * first. This module rewrites PCI windows and unlocks vendor registers; use at
+ * your own risk.
+ *
+ * mode=0 (default)  read-only probe: BARs, ReBAR caps, bridge windows, plus
+ *                   the layout mode 5 would write. Changes nothing.
+ * mode=2            resource test: can the host bridge window hold what we
+ *                   need. In-memory only, no hardware access.
+ * mode=1            apply through the PCI core's own allocator, in the layout
+ *                   the released version of this module used: the top window
+ *                   starts at a fixed 64 GiB and the core places the BARs
+ *                   inside it. Kept as the conservative path, so a box that
+ *                   booted with it keeps booting with it; the packer is not
+ *                   used here. Dry-run unless commit=1 is given as well.
+ * mode=5            apply the packed layout with the addresses written
+ *                   directly. This is what gets the most BAR1 out of a small
+ *                   aperture, and what the mixed A100 + CMP box boots with.
+ * mode=3            resize test only: run the BAR1 resize of every target and
+ *                   report, without touching any window.
+ * mode=4            repair pass: put the BAR type bits back on targets whose
+ *                   boot-time assignment failed.
  */
 
 #include <linux/module.h>
@@ -21,6 +49,9 @@
 #include <linux/io.h>
 #include <linux/slab.h>
 #include <linux/delay.h>
+#include <linux/version.h>
+
+#include "shim_plan.h"
 
 #define DRV_NAME "cmp_rebar_shim"
 
@@ -35,43 +66,196 @@
 #define CMP_BAR1_CONFIG		0xDCC
 #define CMP_REBAR_CAP_BAR1	0xBBC
 #define CMP_REBAR_CTRL_BAR1	0xBC0
+#define CMP_REBAR_CAP_BIT	20	/* BIT(20) of the PCFG cap register */
+#define CMP_CYA_UNLOCK_KEY	0x30
+#define CMP_BAR1_UNLOCK_KEY	0x8000000a
+#define REBAR_ENTRY_STRIDE	8
 
 static int mode = 0;
 module_param(mode, int, 0444);
-MODULE_PARM_DESC(mode, "0=probe, 2=resource-test, 1=apply (dry-run unless commit=1)");
+MODULE_PARM_DESC(mode, "0=probe (default), 1=apply through the PCI core (dry-run unless commit=1), 2=resource test, 3=BAR resize test, 4=repair BAR flags, 5=apply the packed layout");
 
 static bool read_mmio = true;
 module_param(read_mmio, bool, 0444);
 MODULE_PARM_DESC(read_mmio, "probe: read CYA/CAP registers through BAR0");
 
-static bool is_cmp(const struct pci_dev *dev)
+static bool force;
+module_param(force, bool, 0444);
+MODULE_PARM_DESC(force, "commit even when a driver owns one of the target GPUs");
+
+/* Which device IDs are a CMP, and which are a large-BAR neighbour that shares
+ * the window budget but needs no vendor unlock. Comma separated, hex or
+ * decimal, e.g. "0x20c2,0x2082".
+ */
+static char *cmp_devices = "0x20c2,0x2082";
+module_param(cmp_devices, charp, 0444);
+MODULE_PARM_DESC(cmp_devices, "NVIDIA device IDs treated as a CMP 170HX (default 0x20c2,0x2082)");
+
+static char *peer_devices = "0x20b5,0x20b0,0x20b2,0x20b7";
+module_param(peer_devices, charp, 0444);
+MODULE_PARM_DESC(peer_devices, "NVIDIA device IDs of large-BAR cards sharing the tree (default 0x20b5,0x20b0,0x20b2,0x20b7: A100)");
+
+static bool peer_class;
+module_param(peer_class, bool, 0444);
+MODULE_PARM_DESC(peer_class, "also treat any NVIDIA 3D controller with a >=1 GiB prefetchable BAR1 as a peer");
+
+/* Sizes we ask for. The packer walks them down if the aperture disagrees. */
+static ullong bar1_gib = 64;
+module_param(bar1_gib, ullong, 0444);
+MODULE_PARM_DESC(bar1_gib, "BAR1 size wanted for each CMP, in GiB (default 64)");
+
+static ullong peer_bar1_gib = 128;
+module_param(peer_bar1_gib, ullong, 0444);
+MODULE_PARM_DESC(peer_bar1_gib, "BAR1 size wanted for each large-BAR peer, in GiB (default 128)");
+
+static ullong bar3_mib = 32;
+module_param(bar3_mib, ullong, 0444);
+MODULE_PARM_DESC(bar3_mib, "BAR3 size to keep for every target, in MiB (default 32)");
+
+static bool fit_auto = true;
+module_param(fit_auto, bool, 0444);
+MODULE_PARM_DESC(fit_auto, "shrink BAR1 along the sizes the card supports until the layout fits (default); fit_auto=0 fails instead");
+
+/* Where the top window may look. 0 = whatever the host bridge window gives us. */
+static ullong top_start;
+module_param(top_start, ullong, 0444);
+MODULE_PARM_DESC(top_start, "lowest address the top window may use (default: the host bridge prefetchable start)");
+
+static ullong top_end;
+module_param(top_end, ullong, 0444);
+MODULE_PARM_DESC(top_end, "highest address the top window may use (default: the host bridge prefetchable end)");
+
+static ullong pcfg_offset = CMP_PCFG_OFFSET;
+module_param(pcfg_offset, ullong, 0444);
+MODULE_PARM_DESC(pcfg_offset, "BAR0 offset of the PCFG window (default 0x88000, TU102)");
+
+static ullong pcfg_len = CMP_PCFG_LEN;
+module_param(pcfg_len, ullong, 0444);
+MODULE_PARM_DESC(pcfg_len, "length of the PCFG window (default 0x1000)");
+
+static ullong rebar_ctrl_off;
+module_param(rebar_ctrl_off, ullong, 0444);
+MODULE_PARM_DESC(rebar_ctrl_off, "offset of the BAR1 ReBAR control register inside the capability; 0 = find it from the BAR ID field");
+
+static u16 cmp_ids[16];
+static int n_cmp_ids;
+static u16 peer_ids[16];
+static int n_peer_ids;
+
+static int parse_ids(const char *s, u16 *ids, int max)
 {
-	return dev->vendor == PCI_VENDOR_ID_NVIDIA &&
-	       (dev->device == 0x20c2 || dev->device == 0x2082);
+	int n = 0;
+
+	while (s && *s && n < max) {
+		char *end;
+		unsigned long v;
+
+		while (*s == ',' || *s == ' ' || *s == '\t')
+			s++;
+		if (!*s)
+			break;
+		v = simple_strtoul(s, &end, 0);
+		if (end == s)
+			break;
+		ids[n++] = (u16)v;
+		s = end;
+	}
+	return n;
 }
 
-static struct pci_dev *first_cmp(void)
+static bool id_in(const u16 *ids, int n, u16 id)
 {
-	struct pci_dev *dev;
+	int i;
 
-	dev = pci_get_device(PCI_VENDOR_ID_NVIDIA, 0x20c2, NULL);
-	if (dev)
-		return dev;
-	return pci_get_device(PCI_VENDOR_ID_NVIDIA, 0x2082, NULL);
+	for (i = 0; i < n; i++) {
+		if (ids[i] == id)
+			return true;
+	}
+	return false;
+}
+
+static bool is_nvidia(const struct pci_dev *dev)
+{
+	return dev->vendor == PCI_VENDOR_ID_NVIDIA;
+}
+
+static bool is_cmp(const struct pci_dev *dev)
+{
+	return is_nvidia(dev) && id_in(cmp_ids, n_cmp_ids, dev->device);
 }
 
 /*
  * Large-BAR devices that share the same switch tree as the CMP cards.
- * They are not touched by this shim (no ReBAR unlock), but the bridge
+ * They are not resized by this shim (no ReBAR unlock), but the bridge
  * windows in front of them still have to be sized for them, otherwise
  * the whole prefetchable window gets handed to the CMP cards and these
  * devices fail PCI resource assignment ("BAR ... can't assign; no space").
  */
 static bool is_a100(const struct pci_dev *dev)
 {
-	return dev->vendor == PCI_VENDOR_ID_NVIDIA &&
-	       (dev->device == 0x20b5 || dev->device == 0x20b0 ||
-		dev->device == 0x20b2 || dev->device == 0x20b7);
+	if (!is_nvidia(dev))
+		return false;
+	if (id_in(peer_ids, n_peer_ids, dev->device))
+		return true;
+	/* an opt-in catch-all for a card whose device ID nobody has seen yet */
+	if (peer_class && (dev->class >> 8) == PCI_CLASS_DISPLAY_3D &&
+	    resource_size(&dev->resource[1]) >= SZ_1G)
+		return true;
+	return false;
+}
+
+static struct pci_dev *first_cmp(void)
+{
+	struct pci_dev *dev;
+
+	for_each_pci_dev(dev) {
+		if (is_cmp(dev))
+			return dev;
+	}
+	return NULL;
+}
+
+/*
+ * The spec puts one {ctrl, cap} pair per supporting BAR after the ReBAR
+ * capability register, so BAR1's control normally lives at cap + 0x10. NVIDIA
+ * has been seen to lay those pairs out differently, and writing the wrong one
+ * silently changes another BAR's size, so match the BAR ID field and only fall
+ * back to the spec offset when no entry claims the BAR. rebar_ctrl_off=
+ * overrides the search entirely.
+ */
+static int rebar_ctrl_pos(struct pci_dev *dev, int bar)
+{
+	int cap = pci_find_ext_capability(dev, PCI_EXT_CAP_ID_REBAR);
+	u16 entries;
+	u32 reg, ctrl;
+	int i, pos;
+
+	if (!cap) {
+		pr_err(DRV_NAME ": %s: REBAR capability missing\n",
+		       pci_name(dev));
+		return 0;
+	}
+	if (rebar_ctrl_off)
+		return cap + rebar_ctrl_off;
+
+	if (pci_read_config_dword(dev, cap + PCI_REBAR_CAP, &reg))
+		return 0;
+	entries = reg & 0x3f;		/* bits [5:0]: BARs with an entry */
+	if (!entries || entries > 16)
+		entries = PCI_STD_NUM_BARS;
+
+	for (i = 0; i < entries; i++) {
+		pos = cap + PCI_REBAR_CTRL + i * REBAR_ENTRY_STRIDE;
+		if (pci_read_config_dword(dev, pos, &ctrl))
+			continue;
+		if ((ctrl & PCI_REBAR_CTRL_BAR_IDX) == bar)
+			return pos;
+	}
+
+	pos = cap + PCI_REBAR_CTRL + bar * REBAR_ENTRY_STRIDE;
+	pr_info(DRV_NAME ": %s: no ReBAR entry claims BAR%d, using %#x\n",
+		pci_name(dev), bar, pos);
+	return pos;
 }
 
 static resource_size_t dev_pref_size(struct pci_dev *dev)
@@ -79,17 +263,16 @@ static resource_size_t dev_pref_size(struct pci_dev *dev)
 	resource_size_t size = 0;
 	int i;
 
-	if (is_cmp(dev))
-		return (64ULL << 30) + (32ULL << 20);
-
 	/*
-	 * We always shrink the A100 BAR1 to 64 GiB (the largest size below
-	 * the 80 GiB framebuffer) so that two A100s plus the CMP fit in the
-	 * 448 GiB root window. Report the post-resize size here; the actual
-	 * ReBAR write happens in prepare_a100().
+	 * What we intend the card to end up with, not what the firmware gave
+	 * it: the windows in front of it have to be sized for that. The same
+	 * parameters drive the packer in mode 5, so the two paths cannot drift
+	 * apart.
 	 */
+	if (is_cmp(dev))
+		return bar1_gib * SZ_1G + bar3_mib * SZ_1M;
 	if (is_a100(dev))
-		return (64ULL << 30) + (32ULL << 20);
+		return peer_bar1_gib * SZ_1G + bar3_mib * SZ_1M;
 
 	for (i = 0; i < PCI_STD_NUM_BARS; i++) {
 		struct resource *r = &dev->resource[i];
@@ -695,15 +878,33 @@ static void write_bridges_walk(struct pci_bus *bus)
 	}
 }
 
-static int unlock_rebar(struct pci_dev *dev)
+/*
+ * The CMP hides its BAR1 resize behind a vendor lock: poke the CYA and
+ * BAR1_CONFIG registers in the PCFG window reached through BAR0, then write
+ * the size index into the PCFG copy of the ReBAR control register. The values
+ * are the ones validated on TU102; see pcfg_offset/pcfg_len if yours differ.
+ */
+static int unlock_rebar(struct pci_dev *dev, u64 bytes)
 {
 	void __iomem *pcfg;
 	u16 cmd;
 	u32 cap, ctrl;
+	int idx = pci_rebar_bytes_to_size(bytes);
 	int ret = 0;
 
-	pcfg = ioremap(pci_resource_start(dev, 0) + CMP_PCFG_OFFSET,
-		       CMP_PCFG_LEN);
+	if (!pci_resource_len(dev, 0)) {
+		pr_err(DRV_NAME ": %s: BAR0 is not assigned, cannot reach PCFG\n",
+		       pci_name(dev));
+		return -ENODEV;
+	}
+	if (pci_resource_len(dev, 0) < pcfg_offset + pcfg_len) {
+		pr_err(DRV_NAME ": %s: BAR0 is %llu bytes, too small for a PCFG window at %#llx\n",
+		       pci_name(dev), (u64)pci_resource_len(dev, 0),
+		       pcfg_offset);
+		return -EOVERFLOW;
+	}
+
+	pcfg = ioremap(pci_resource_start(dev, 0) + pcfg_offset, pcfg_len);
 	if (!pcfg) {
 		pr_err(DRV_NAME ": %s: ioremap PCFG failed\n", pci_name(dev));
 		return -ENOMEM;
@@ -720,14 +921,14 @@ static int unlock_rebar(struct pci_dev *dev)
 		ret = -EIO;
 		goto out;
 	}
-	if (!(cap & BIT(20)))
+	if (!(cap & BIT(CMP_REBAR_CAP_BIT)))
 		pr_info(DRV_NAME ": %s: REBAR cap locked (%#x), unlocking\n",
 			pci_name(dev), cap);
 
-	writel(0x30, pcfg + CMP_CYA_RESIZE_BAR1);
-	writel(0x8000000a, pcfg + CMP_BAR1_CONFIG);
+	writel(CMP_CYA_UNLOCK_KEY, pcfg + CMP_CYA_RESIZE_BAR1);
+	writel(CMP_BAR1_UNLOCK_KEY, pcfg + CMP_BAR1_CONFIG);
 	cap = readl(pcfg + CMP_REBAR_CAP_BAR1);
-	if (cap == 0xffffffff || !(cap & BIT(20))) {
+	if (cap == 0xffffffff || !(cap & BIT(CMP_REBAR_CAP_BIT))) {
 		pr_err(DRV_NAME ": %s: unlock did not take (%#x)\n",
 		       pci_name(dev), cap);
 		ret = -EIO;
@@ -735,12 +936,18 @@ static int unlock_rebar(struct pci_dev *dev)
 	}
 
 	ctrl = readl(pcfg + CMP_REBAR_CTRL_BAR1);
-	ctrl &= ~0x3f00;
-	ctrl |= 16 << 8;
+	ctrl &= ~PCI_REBAR_CTRL_BAR_SIZE;
+	ctrl |= (u32)idx << PCI_REBAR_CTRL_BAR_SHIFT;
 	writel(ctrl, pcfg + CMP_REBAR_CTRL_BAR1);
 	ctrl = readl(pcfg + CMP_REBAR_CTRL_BAR1);
-	pr_info(DRV_NAME ": %s: REBAR ctrl now %#x (size=%u)\n",
-		pci_name(dev), ctrl, (ctrl >> 8) & 0x3f);
+	if (((ctrl & PCI_REBAR_CTRL_BAR_SIZE) >> PCI_REBAR_CTRL_BAR_SHIFT) != idx) {
+		pr_err(DRV_NAME ": %s: PCFG ctrl reads back %#x, wanted size index %d\n",
+		       pci_name(dev), ctrl, idx);
+		ret = -EIO;
+		goto out;
+	}
+	pr_info(DRV_NAME ": %s: REBAR ctrl now %#x (size=%u, %llu MiB)\n",
+		pci_name(dev), ctrl, (ctrl >> 8) & 0x3f, bytes >> 20);
 out:
 	pci_write_config_word(dev, PCI_COMMAND, cmd);
 	iounmap(pcfg);
@@ -753,12 +960,13 @@ static int prepare_gpu(struct pci_dev *dev, bool do_commit)
 	struct resource *r3 = &dev->resource[3];
 	u16 cmd = 0;
 
-	pr_info(DRV_NAME ": GPU %s: BAR1 %#llx/%#llx BAR3 %#llx/%#llx -> 64G/32M\n",
+	pr_info(DRV_NAME ": GPU %s: BAR1 %#llx/%#llx BAR3 %#llx/%#llx -> %llu MiB/%llu MiB\n",
 		pci_name(dev),
 		(unsigned long long)r1->start,
 		(unsigned long long)resource_size(r1),
 		(unsigned long long)r3->start,
-		(unsigned long long)resource_size(r3));
+		(unsigned long long)resource_size(r3),
+		bar1_gib * SZ_1G >> 20, bar3_mib);
 
 	if (!do_commit)
 		return 0;
@@ -774,7 +982,7 @@ static int prepare_gpu(struct pci_dev *dev, bool do_commit)
 		pci_write_config_word(dev, PCI_COMMAND,
 				      cmd & ~PCI_COMMAND_MEMORY);
 
-	if (unlock_rebar(dev)) {
+	if (unlock_rebar(dev, bar1_gib * SZ_1G)) {
 		pci_write_config_word(dev, PCI_COMMAND, cmd);
 		return -EIO;
 	}
@@ -782,13 +990,14 @@ static int prepare_gpu(struct pci_dev *dev, bool do_commit)
 	pci_release_resource(dev, 1);
 	pci_release_resource(dev, 3);
 
+	/* size only: the PCI core picks the address in this mode */
 	r1->start = 0;
-	r1->end = (64ULL << 30) - 1;
+	r1->end = bar1_gib * SZ_1G - 1;
 	r1->flags |= IORESOURCE_MEM | IORESOURCE_PREFETCH |
 		     IORESOURCE_MEM_64 | IORESOURCE_SIZEALIGN;
 
 	r3->start = 0;
-	r3->end = (32ULL << 20) - 1;
+	r3->end = bar3_mib * SZ_1M - 1;
 	r3->flags |= IORESOURCE_MEM | IORESOURCE_PREFETCH |
 		     IORESOURCE_MEM_64 | IORESOURCE_SIZEALIGN;
 
@@ -808,17 +1017,19 @@ static int prepare_a100(struct pci_dev *dev)
 	struct resource *r1 = &dev->resource[1];
 	struct resource *r3 = &dev->resource[3];
 	u32 sizes = pci_rebar_get_possible_sizes(dev, 1);
-	int idx = pci_rebar_bytes_to_size(64ULL << 30);
+	u64 want = peer_bar1_gib * SZ_1G;
+	int idx = pci_rebar_bytes_to_size(want);
 	int cap = pci_find_ext_capability(dev, PCI_EXT_CAP_ID_REBAR);
+	int pos;
 	u32 ctrl;
 	u16 cmd = 0;
 
-	pr_info(DRV_NAME ": A100 %s: possible BAR1 sizes=%#x, 64G index=%d\n",
-		pci_name(dev), sizes, idx);
+	pr_info(DRV_NAME ": peer %s: possible BAR1 sizes=%#x, %llu MiB index=%d\n",
+		pci_name(dev), sizes, want >> 20, idx);
 
 	if (!(sizes & BIT(idx))) {
-		pr_err(DRV_NAME ": %s: 64G BAR1 not supported\n",
-		       pci_name(dev));
+		pr_err(DRV_NAME ": %s: %llu MiB BAR1 not supported\n",
+		       pci_name(dev), want >> 20);
 		return -EOPNOTSUPP;
 	}
 	if (!cap) {
@@ -844,7 +1055,7 @@ static int prepare_a100(struct pci_dev *dev)
 	r0->flags |= IORESOURCE_MEM | IORESOURCE_SIZEALIGN;
 
 	r1->start = 0;
-	r1->end = (64ULL << 30) - 1;
+	r1->end = want - 1;
 	r1->flags |= IORESOURCE_MEM | IORESOURCE_PREFETCH |
 		     IORESOURCE_MEM_64 | IORESOURCE_SIZEALIGN |
 		     IORESOURCE_UNSET |
@@ -852,42 +1063,43 @@ static int prepare_a100(struct pci_dev *dev)
 		     PCI_BASE_ADDRESS_MEM_PREFETCH;
 
 	r3->start = 0;
-	r3->end = (32ULL << 20) - 1;
+	r3->end = bar3_mib * SZ_1M - 1;
 	r3->flags |= IORESOURCE_MEM | IORESOURCE_PREFETCH |
 		     IORESOURCE_MEM_64 | IORESOURCE_SIZEALIGN |
 		     PCI_BASE_ADDRESS_MEM_TYPE_64 |
 		     PCI_BASE_ADDRESS_MEM_PREFETCH;
 
 	/*
-	 * Shrink BAR1 to 64 GiB so two A100s (64G+32M each) plus the CMP
-	 * fit the 448 GiB root window. The firmware leaves the A100 BAR1
-	 * at 128 GiB, which cannot be packed twice.
+	 * Shrink BAR1 to what was asked for. The firmware leaves these cards
+	 * at their largest size, which cannot always be packed twice in the
+	 * aperture the host bridge has.
 	 *
-	 * NVIDIA places a supported-sizes register before each control
-	 * register, so BAR1's control lives at cap + 0x10 instead of the
-	 * standard cap + 0x0c. pci_resize_resource() writes the standard
-	 * offset (hitting the supported-sizes register) and also tries to
-	 * reassign immediately, which fails before our windows exist, so
-	 * write the control register directly and leave assignment to
-	 * pci_bus_assign_resources() below.
+	 * Write the control register directly rather than going through
+	 * pci_resize_resource(): that helper also reassigns immediately, which
+	 * fails before our windows exist. Assignment is left to
+	 * pci_bus_assign_resources() by the caller. The position comes from the
+	 * BAR ID field of the capability, not from a fixed offset.
 	 */
+	pos = rebar_ctrl_pos(dev, 1);
+	if (!pos)
+		return -ENODEV;
+
 	pci_read_config_word(dev, PCI_COMMAND, &cmd);
 	pci_write_config_word(dev, PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY);
-	pci_read_config_dword(dev, cap + 0x10, &ctrl);
+	pci_read_config_dword(dev, pos, &ctrl);
 	ctrl &= ~PCI_REBAR_CTRL_BAR_SIZE;
 	ctrl |= (u32)idx << PCI_REBAR_CTRL_BAR_SHIFT;
-	pci_write_config_dword(dev, cap + 0x10, ctrl);
-	pci_read_config_dword(dev, cap + 0x10, &ctrl);
-	pr_info(DRV_NAME ": %s: BAR1 ctrl now %#x (size idx=%u)\n",
-		pci_name(dev), ctrl,
+	pci_write_config_dword(dev, pos, ctrl);
+	if (pci_read_config_dword(dev, pos, &ctrl))
+		return -EIO;
+	if (((ctrl & PCI_REBAR_CTRL_BAR_SIZE) >> PCI_REBAR_CTRL_BAR_SHIFT) != idx) {
+		pr_err(DRV_NAME ": %s: BAR1 ctrl @%#x reads back %#x, wanted size index %d\n",
+		       pci_name(dev), pos, ctrl, idx);
+		return -EIO;
+	}
+	pr_info(DRV_NAME ": %s: BAR1 ctrl @%#x now %#x (size idx=%u)\n",
+		pci_name(dev), pos, ctrl,
 		(ctrl & PCI_REBAR_CTRL_BAR_SIZE) >> PCI_REBAR_CTRL_BAR_SHIFT);
-
-	r1->end = (64ULL << 30) - 1;
-	r1->flags |= IORESOURCE_MEM | IORESOURCE_PREFETCH |
-		     IORESOURCE_MEM_64 | IORESOURCE_SIZEALIGN |
-		     IORESOURCE_UNSET |
-		     PCI_BASE_ADDRESS_MEM_TYPE_64 |
-		     PCI_BASE_ADDRESS_MEM_PREFETCH;
 
 	return 0;
 }
@@ -1136,60 +1348,18 @@ static int resize_a100_test(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* mode 5: hand-placed 128G / 128G / 64G BAR1 layout                  */
+/* config space writes                                                */
 /*                                                                    */
-/* 05:00.0 A100  BAR1 128G @0x2000000000  BAR3 32M @0x4000000000       */
-/* 06:00.0 A100  BAR1 128G @0x6000000000  BAR3 32M @0x5FC0000000       */
-/* 09:00.0 CMP   BAR1  64G @0x1000000000  BAR3 32M @0x0FC0000000       */
-/*                                                                    */
-/* Each device's BAR3 sits inside its own leaf bridge window, either   */
-/* right behind (A100 #1) or right before (A100 #2, CMP) the 128G/64G  */
-/* BAR1, so the whole tree ends at exactly 0x7fffffffff and fits the   */
-/* 455.5G host-bridge window [0xe20000000-0x7fffffffff].               */
+/* Every write here is followed by a read-back, because a rejected    */
+/* write to a BAR or a window register is otherwise silent until the   */
+/* device stops answering.                                            */
 /* ------------------------------------------------------------------ */
-
-#define BAR5_A100_128G	(128ULL << 30)
-#define BAR5_CMP_64G	(64ULL << 30)
-#define BAR5_BAR3_32M	(32ULL << 20)
-
-struct bar5_pin {
-	unsigned int bus, devfn;
-	int resno;
-	u64 start, size;
-};
-
-static const struct bar5_pin bar5_pins[] = {
-	{ 5, PCI_DEVFN(0, 0), 1, 0x2000000000ULL, BAR5_A100_128G },
-	{ 5, PCI_DEVFN(0, 0), 3, 0x4000000000ULL, BAR5_BAR3_32M },
-	{ 6, PCI_DEVFN(0, 0), 1, 0x6000000000ULL, BAR5_A100_128G },
-	{ 6, PCI_DEVFN(0, 0), 3, 0x5FC0000000ULL, BAR5_BAR3_32M },
-	{ 9, PCI_DEVFN(0, 0), 1, 0x1000000000ULL, BAR5_CMP_64G },
-	{ 9, PCI_DEVFN(0, 0), 3, 0x0FC0000000ULL, BAR5_BAR3_32M },
-};
-
-struct win5_pin {
-	unsigned int bus;
-	u64 start, end;
-};
-
-/* request order must be parents before children */
-static const struct win5_pin win5_pins[] = {
-	{ 1, 0x0FC0000000ULL, 0x7FFFFFFFFFULL },
-	{ 2, 0x0FC0000000ULL, 0x7FFFFFFFFFULL },
-	{ 3, 0x2000000000ULL, 0x7FFFFFFFFFULL },
-	{ 4, 0x2000000000ULL, 0x7FFFFFFFFFULL },
-	{ 5, 0x2000000000ULL, 0x4001FFFFFFULL },
-	{ 6, 0x5FC0000000ULL, 0x7FFFFFFFFFULL },
-	{ 7, 0x0FC0000000ULL, 0x1FFFFFFFFFULL },
-	{ 8, 0x0FC0000000ULL, 0x1FFFFFFFFFULL },
-	{ 9, 0x0FC0000000ULL, 0x1FFFFFFFFFULL },
-};
 
 static int a100_rebar_set_bar1(struct pci_dev *dev, u64 bytes)
 {
-	int idx = pci_rebar_bytes_to_size(bytes);
-	int cap = pci_find_ext_capability(dev, PCI_EXT_CAP_ID_REBAR);
 	u32 sizes = pci_rebar_get_possible_sizes(dev, 1);
+	int idx = pci_rebar_bytes_to_size(bytes);
+	int pos;
 	u32 ctrl;
 
 	if (!(sizes & BIT(idx))) {
@@ -1197,19 +1367,25 @@ static int a100_rebar_set_bar1(struct pci_dev *dev, u64 bytes)
 		       pci_name(dev), bytes >> 20, sizes);
 		return -EOPNOTSUPP;
 	}
-	if (!cap) {
-		pr_err(DRV_NAME ": %s: REBAR capability missing\n",
-		       pci_name(dev));
-		return -ENODEV;
-	}
 
-	pci_read_config_dword(dev, cap + 0x10, &ctrl);
+	pos = rebar_ctrl_pos(dev, 1);
+	if (!pos)
+		return -ENODEV;
+
+	if (pci_read_config_dword(dev, pos, &ctrl))
+		return -EIO;
 	ctrl &= ~PCI_REBAR_CTRL_BAR_SIZE;
 	ctrl |= (u32)idx << PCI_REBAR_CTRL_BAR_SHIFT;
-	pci_write_config_dword(dev, cap + 0x10, ctrl);
-	pci_read_config_dword(dev, cap + 0x10, &ctrl);
-	pr_info(DRV_NAME ": %s: ReBAR BAR1 -> %llu MiB (ctrl %#x)\n",
-		pci_name(dev), bytes >> 20, ctrl);
+	pci_write_config_dword(dev, pos, ctrl);
+	if (pci_read_config_dword(dev, pos, &ctrl))
+		return -EIO;
+	if (((ctrl & PCI_REBAR_CTRL_BAR_SIZE) >> PCI_REBAR_CTRL_BAR_SHIFT) != idx) {
+		pr_err(DRV_NAME ": %s: BAR1 ctrl @%#x reads back %#x, wanted size index %d\n",
+		       pci_name(dev), pos, ctrl, idx);
+		return -EIO;
+	}
+	pr_info(DRV_NAME ": %s: ReBAR BAR1 -> %llu MiB (ctrl %#x @%#x)\n",
+		pci_name(dev), bytes >> 20, ctrl, pos);
 	return 0;
 }
 
@@ -1253,7 +1429,8 @@ static void gpu_decode(struct pci_dev *dev, bool on)
 {
 	u16 cmd = 0;
 
-	pci_read_config_word(dev, PCI_COMMAND, &cmd);
+	if (pci_read_config_word(dev, PCI_COMMAND, &cmd))
+		return;
 	if (on)
 		cmd |= PCI_COMMAND_MEMORY;
 	else
@@ -1261,235 +1438,974 @@ static void gpu_decode(struct pci_dev *dev, bool on)
 	pci_write_config_word(dev, PCI_COMMAND, cmd);
 }
 
-static int apply5(bool do_commit)
+/* ------------------------------------------------------------------ */
+/* mode 5: the packed layout                                          */
+/*                                                                    */
+/* Everything here is discovered at load time: which cards are there, */
+/* how many, and where they hang. No bus number, slot or card count   */
+/* is baked in, so a different mix of cards needs a module parameter  */
+/* at most, never a code change. The addresses come from shim_pack     */
+/* (shim_plan.h), which is what keeps the prefetchable window small:  */
+/* BAR3 goes into the alignment gap its BAR1 leaves anyway instead of */
+/* being appended behind it.                                          */
+/* ------------------------------------------------------------------ */
+
+struct shim_target {
+	struct pci_dev *pdev;
+	bool cmp;			/* needs the vendor PCFG unlock */
+	u64 want;			/* BAR1 size we asked for */
+	u64 supported[SHIM_MAX_SIZES];	/* BAR1 sizes the card offers */
+	int nsupported;
+	int bus_idx;			/* index into tree.bus[] */
+	/* from the plan */
+	u64 bar1, bar3;
+	u64 bar1_start, bar3_start;
+};
+
+struct shim_tree {
+	struct pci_bus *bus[SHIM_MAX_BUS];
+	int parent[SHIM_MAX_BUS];
+	int nbuses;
+	struct shim_target tg[SHIM_MAX_DEVS];
+	int ntargets;
+	struct pci_bus *top;
+	struct resource *top_res;	/* top->resource[2] */
+	struct resource *root_res;	/* the host bridge prefetchable window */
+	u64 lo, hi;			/* what the user allows us to use */
+	struct shim_plan plan;
+	struct shim_range old_win[SHIM_MAX_BUS];	/* for the failure path */
+	int old_saved[SHIM_MAX_BUS];
+};
+
+static void tree_put(struct shim_tree *t)
 {
-	struct pci_dev *cmp, *gpus[3];
-	struct pci_bus *top_bus, *bus;
-	struct resource *top_win, *root_win, *r;
-	const struct win5_pin *wp;
-	resource_size_t min_start = ~0ULL, max_end = 0;
+	int i;
+
+	for (i = 0; i < t->ntargets; i++) {
+		if (t->tg[i].pdev) {
+			pci_dev_put(t->tg[i].pdev);
+			t->tg[i].pdev = NULL;
+		}
+	}
+	t->ntargets = 0;
+}
+
+static int tree_add_bus(struct shim_tree *t, struct pci_bus *bus, int parent)
+{
+	int i;
+
+	for (i = 0; i < t->nbuses; i++) {
+		if (t->bus[i] == bus)
+			return i;
+	}
+	if (t->nbuses >= SHIM_MAX_BUS)
+		return -ENOSPC;
+	t->bus[t->nbuses] = bus;
+	t->parent[t->nbuses] = parent;
+	return t->nbuses++;
+}
+
+/* Is @bus one of the bridges whose window we lay out? */
+static bool tree_has_bus(const struct shim_tree *t, struct pci_bus *bus)
+{
+	int i;
+
+	for (i = 0; i < t->nbuses; i++) {
+		if (t->bus[i] == bus)
+			return true;
+	}
+	return false;
+}
+
+static bool is_target(struct pci_dev *dev)
+{
+	return is_cmp(dev) || is_a100(dev);
+}
+
+/*
+ * Sizes we are willing to use for this card's BAR1, largest first.
+ *
+ * What we were asked for is always in the list. The ReBAR mask only says what
+ * the card's own firmware advertises: mode 1 can only get an advertised size
+ * from the PCI core, while mode 5 writes the BAR register itself and lets the
+ * read-back decide. So the mask shapes what we may shrink *to*, and a request
+ * above it is reported instead of being silently downgraded.
+ */
+static int target_ladder(struct pci_dev *dev, u64 want, u64 *sizes, int max)
+{
+	u32 mask = pci_rebar_get_possible_sizes(dev, 1);
+	int n = 0, i;
+
+	if (!is_power_of_2(want) || want < SZ_1M) {
+		pr_err(DRV_NAME ": %s: BAR1 size %#llx is not a power-of-two size\n",
+		       pci_name(dev), want);
+		return 0;
+	}
+	if (max < 1)
+		return 0;
+	sizes[n++] = want;
+
+	for (i = 31; i >= 0 && n < max; i--) {
+		u64 sz = (u64)SZ_1M << i;
+
+		if (!(mask & BIT(i)) || sz >= want)
+			continue;
+		sizes[n++] = sz;
+	}
+
+	if (!mask) {
+		pr_info(DRV_NAME ": %s: no ReBAR mask for BAR1 (reads 0), asking for %llu MiB and nothing to shrink to\n",
+			pci_name(dev), want >> 20);
+	} else if (!(mask & BIT(order_base_2(want) - 20))) {
+		u64 top = (u64)SZ_1M << (fls(mask) - 1);
+
+		pr_info(DRV_NAME ": %s: ReBAR advertises up to %llu MiB for BAR1, %llu MiB only works pinned to a register\n",
+			pci_name(dev), top >> 20, want >> 20);
+	}
+	return n;
+}
+
+/*
+ * Find the targets and the bridge chain above them. Cards hanging off two
+ * different host bridges are refused: the packer builds one window tree, and
+ * silently laying out two of them would leave one half inconsistent.
+ *
+ * The scan keeps no reference of its own: it records bus and devfn and then
+ * takes a real reference per target, so nothing leaks whichever way the scan
+ * ends.
+ */
+static int collect_tree(struct shim_tree *t)
+{
+	struct pci_dev *dev;
+	struct pci_bus *bus, *top;
+	unsigned short found[SHIM_MAX_DEVS][2];
+	int i, nfound = 0, ret = 0;
+
+	memset(t, 0, sizeof(*t));
+
+	for_each_pci_dev(dev) {
+		bool cmp;
+		u64 want;
+
+		if (!is_target(dev))
+			continue;
+		if (nfound >= SHIM_MAX_DEVS) {
+			pr_err(DRV_NAME ": more than %d target GPUs\n", SHIM_MAX_DEVS);
+			pci_dev_put(dev);
+			return -E2BIG;
+		}
+		cmp = is_cmp(dev);
+		want = (cmp ? bar1_gib : peer_bar1_gib) * SZ_1G;
+		found[nfound][0] = dev->bus->number;
+		found[nfound][1] = dev->devfn;
+		pr_info(DRV_NAME ": target %s %s: want BAR1 %llu MiB + BAR3 %llu MiB, bus idx pending\n",
+			pci_name(dev), cmp ? "cmp" : "peer", want >> 20,
+			bar3_mib * SZ_1M >> 20);
+		nfound++;
+	}
+
+	for (i = 0; i < nfound; i++) {
+		struct shim_target *tg = &t->tg[t->ntargets];
+
+		dev = pci_get_domain_bus_and_slot(0, found[i][0], found[i][1]);
+		if (!dev) {
+			pr_err(DRV_NAME ": %02x:%02x.%d disappeared during the scan\n",
+			       found[i][0], PCI_SLOT(found[i][1]),
+			       PCI_FUNC(found[i][1]));
+			ret = -ENODEV;
+			goto err;
+		}
+		tg->pdev = dev;		/* the reference we just took */
+		tg->cmp = is_cmp(dev);
+		tg->want = (tg->cmp ? bar1_gib : peer_bar1_gib) * SZ_1G;
+		tg->bar1 = tg->want;
+		tg->bar3 = bar3_mib * SZ_1M;
+		tg->nsupported = target_ladder(dev, tg->want, tg->supported,
+					       SHIM_MAX_SIZES);
+		tg->bus_idx = -1;
+		t->ntargets++;
+	}
+
+	if (!t->ntargets) {
+		pr_err(DRV_NAME ": no target GPU found (cmp_devices=%s peer_devices=%s peer_class=%d)\n",
+		       cmp_devices, peer_devices, peer_class);
+		return -ENODEV;
+	}
+
+	/* the bridge chain, top first, for every target. The top is the
+	 * bridge bus right below the host bridge, the same bus find_top_bus()
+	 * stops at: its prefetchable window is the child of the host bridge
+	 * window and it is the only window we can still write.
+	 */
+	for (i = 0; i < t->ntargets; i++) {
+		struct pci_bus *chain[SHIM_MAX_BUS];
+		struct pci_dev *self;
+		int depth = 0, idx = -1;
+
+		for (bus = t->tg[i].pdev->bus; bus && depth < SHIM_MAX_BUS;
+		     bus = bus->parent) {
+			chain[depth++] = bus;
+			if (!bus->parent || !bus->parent->parent)
+				break;
+		}
+		if (!depth) {
+			ret = -ENODEV;
+			goto err;
+		}
+		top = chain[depth - 1];
+		self = top->self;
+		if (!self) {
+			pr_err(DRV_NAME ": bus %02x has no bridge device, cannot program a window\n",
+			       top->number);
+			ret = -ENODEV;
+			goto err;
+		}
+		if (!t->top) {
+			t->top = top;
+		} else if (t->top != top) {
+			pr_err(DRV_NAME ": targets hang off two host bridges (%s and %s); one pass per root port is all this module does\n",
+			       pci_name(t->top->self), pci_name(self));
+			ret = -EOPNOTSUPP;
+			goto err;
+		}
+		while (depth--) {
+			idx = tree_add_bus(t, chain[depth], idx);
+			if (idx < 0) {
+				ret = -ENOSPC;
+				goto err;
+			}
+		}
+		t->tg[i].bus_idx = idx;
+	}
+
+	t->top_res = t->top->resource[2];
+	if (!t->top_res) {
+		pr_err(DRV_NAME ": no prefetchable window on %s\n",
+		       pci_name(t->top->self));
+		ret = -ENODEV;
+		goto err;
+	}
+	t->root_res = t->top_res->parent;
+	if (!t->root_res) {
+		pr_err(DRV_NAME ": %s prefetchable window has no parent\n",
+		       pci_name(t->top->self));
+		ret = -ENODEV;
+		goto err;
+	}
+
+	t->lo = top_start ? top_start : (u64)t->root_res->start;
+	t->hi = top_end ? top_end : (u64)t->root_res->end;
+	if (t->lo < (u64)t->root_res->start || t->hi > (u64)t->root_res->end ||
+	    t->hi <= t->lo) {
+		pr_err(DRV_NAME ": requested range %#llx-%#llx is not inside the host bridge window %#llx-%#llx\n",
+		       t->lo, t->hi, (u64)t->root_res->start,
+		       (u64)t->root_res->end);
+		ret = -ERANGE;
+		goto err;
+	}
+
+	/* parents before children, which the packer insists on */
+	for (i = 1; i < t->nbuses; i++) {
+		if (t->parent[i] < 0 || t->parent[i] >= i) {
+			pr_err(DRV_NAME ": bus table is not top-first\n");
+			ret = -EINVAL;
+			goto err;
+		}
+	}
+
+	for (i = 0; i < t->ntargets; i++) {
+		struct shim_target *tg = &t->tg[i];
+
+		pr_info(DRV_NAME ": %s: %d BAR1 size(s), best %llu MiB, asked for %llu MiB, leaf bus idx %d\n",
+			pci_name(tg->pdev), tg->nsupported,
+			tg->supported[0] >> 20, tg->want >> 20, tg->bus_idx);
+	}
+	for (i = 0; i < t->nbuses; i++) {
+		pr_info(DRV_NAME ": bus %02x idx %d parent %d %s\n",
+			t->bus[i]->number, i, t->parent[i],
+			t->bus[i]->self ? pci_name(t->bus[i]->self) : "host bridge");
+	}
+	pr_info(DRV_NAME ": %d target(s), %d bridge window(s), host bridge window %#llx-%#llx, usable %#llx-%#llx\n",
+		t->ntargets, t->nbuses, (u64)t->root_res->start,
+		(u64)t->root_res->end, t->lo, t->hi);
+	return 0;
+
+err:
+	tree_put(t);
+	return ret;
+}
+
+static const char *win_name(const struct shim_tree *t, int win)
+{
+	static const char none[] = "none";
+
+	if (win < 0)
+		return none;
+	if (win >= t->nbuses || !t->bus[win]->self)
+		return "?";
+	return pci_name(t->bus[win]->self);
+}
+
+static const char *res_name(const struct resource *r)
+{
+	return r->name && *r->name ? r->name : "range";
+}
+
+/* A prefetchable range of somebody we do not move. @win is the deepest window
+ * we program that may keep covering it, -1 for none; @must_cover asks for the
+ * window at @win and every window above it to keep covering the range, which is
+ * how a subtree we do not reprogram keeps working while everything around it
+ * moves.
+ *
+ * Ranges the aperture cannot reach are not constraints: nothing we place can
+ * collide with them, and asking a window to reach over a range that lies outside
+ * the aperture we are allowed to use would make the whole layout impossible
+ * instead of merely tight.
+ */
+static int add_avoid(struct shim_tree *t, struct shim_constraints *c, int win,
+		     struct resource *r, bool must_cover)
+{
+	struct shim_range range;
+
+	if (resource_size(r) == 0 || r->flags & IORESOURCE_UNSET)
+		return 0;
+
+	range.start = (u64)r->start;
+	range.end = (u64)r->end;
+	if (!shim_range_touches(&range, t->lo, t->hi)) {
+		pr_info(DRV_NAME ": %s %#llx-%#llx is outside the usable %#llx-%#llx, nothing to keep clear\n",
+			res_name(r), range.start, range.end, t->lo, t->hi);
+		return 0;
+	}
+	if (must_cover && !shim_range_within(&range, t->lo, t->hi)) {
+		pr_warn(DRV_NAME ": %s %#llx-%#llx sticks out of the usable %#llx-%#llx: no window of ours can reach over it, leaving it to the windows above\n",
+			res_name(r), range.start, range.end, t->lo, t->hi);
+		must_cover = false;
+	}
+	if (c->nforeign >= SHIM_MAX_RANGES) {
+		pr_warn(DRV_NAME ": too many reserved ranges, dropping %#llx-%#llx\n",
+			range.start, range.end);
+		return -E2BIG;
+	}
+	c->foreign[c->nforeign].range = range;
+	c->foreign[c->nforeign].bus = win;
+	c->foreign[c->nforeign].must_cover = must_cover;
+	c->nforeign++;
+	pr_info(DRV_NAME ": keep %#llx-%#llx out of the BARs (%s, window %s%s)\n",
+		range.start, range.end, res_name(r), win_name(t, win),
+		must_cover ? ", and its window must reach over it" : "");
+	return 0;
+}
+
+static int plan_bridges(struct shim_tree *t, struct shim_constraints *c)
+{
+	struct resource *r;
+	struct pci_dev *dev;
+	int i, bar, ret = 0;
+
+	/* What the host bridge already gave to another root port is off
+	 * limits: taking it would steal that port's aperture.
+	 */
+	for (r = t->root_res->child; r; r = r->sibling) {
+		if (r == t->top_res)
+			continue;
+		if (!(r->flags & IORESOURCE_PREFETCH))
+			continue;
+		if (add_avoid(t, c, -1, r, false))
+			return -E2BIG;
+	}
+
+	/* Under our own bridges: a subtree we do not reprogram must survive
+	 * untouched, and a device we do not move keeps its BAR. Both stay out
+	 * of the BAR placement, and the windows still decode them.
+	 */
+	for (i = 0; i < t->nbuses; i++) {
+		list_for_each_entry(dev, &t->bus[i]->devices, bus_list) {
+			if (dev->subordinate) {
+				struct resource *pr;
+
+				if (tree_has_bus(t, dev->subordinate))
+					continue;
+				pr = dev->subordinate->resource[2];
+				if (pr && resource_size(pr))
+					ret = add_avoid(t, c, i, pr, true);
+				continue;
+			}
+			if (is_target(dev))
+				continue;
+			for (bar = 0; bar < PCI_STD_NUM_BARS; bar++) {
+				r = &dev->resource[bar];
+
+				if (!(r->flags & IORESOURCE_PREFETCH))
+					continue;
+				ret = add_avoid(t, c, i, r, false);
+				if (ret)
+					break;
+			}
+			if (ret)
+				break;
+		}
+	}
+	return ret;
+}
+
+/* The BAR bytes the targets asked for, before the packer shrinks anything. */
+static u64 asked_bytes(const struct shim_tree *t)
+{
+	int i;
+	u64 total = 0;
+
+	for (i = 0; i < t->ntargets; i++)
+		total += t->tg[i].bar1 + t->tg[i].bar3;
+	return total;
+}
+
+/* What the same cards cost when BAR3 is appended behind BAR1 instead of put in
+ * its alignment gap: one extra alignment step per card. Printed next to the
+ * packed number so the saving is visible in dmesg.
+ */
+static u64 naive_span(const struct shim_plan *p)
+{
+	int i;
+	u64 total = 0;
+
+	for (i = 0; i < p->ndevs; i++)
+		total += round_up(p->devs[i].bar1_size + p->devs[i].bar3_size,
+				  p->devs[i].bar1_size);
+	return total;
+}
+
+static void print_plan(struct shim_tree *t, int shrinks)
+{
+	struct shim_plan *p = &t->plan;
+	int i;
+
+	pr_info(DRV_NAME ": packed top window %#llx-%#llx (%llu MiB); BAR1 then BAR3 would need %llu MiB, the BARs themselves are %llu MiB\n",
+		p->start, p->end, (u64)p->span >> 20,
+		naive_span(p) >> 20, (u64)p->bytes >> 20);
+	for (i = 0; i < t->nbuses; i++) {
+		if (!p->wins[i].used)
+			continue;
+		pr_info(DRV_NAME ": window %s %#llx-%#llx\n",
+			t->bus[i]->self ? pci_name(t->bus[i]->self) : "root",
+			p->wins[i].range.start, p->wins[i].range.end);
+	}
+	for (i = 0; i < t->ntargets; i++) {
+		struct shim_target *tg = &t->tg[i];
+		int j;
+
+		for (j = 0; j < p->ndevs; j++) {
+			if (p->devs[j].id != i)
+				continue;
+			tg->bar1 = p->devs[j].bar1_size;
+			tg->bar3 = p->devs[j].bar3_size;
+			tg->bar1_start = p->devs[j].bar1_start;
+			tg->bar3_start = p->devs[j].bar3_start;
+			pr_info(DRV_NAME ": %s BAR1 %#llx+%llu MiB BAR3 %#llx+%llu MiB\n",
+				pci_name(tg->pdev), tg->bar1_start,
+				tg->bar1 >> 20, tg->bar3_start,
+				tg->bar3 >> 20);
+		}
+	}
+	if (shrinks)
+		pr_info(DRV_NAME ": the aperture did not hold what was asked for; %d BAR1 size step(s) down (fit=auto)\n",
+			shrinks);
+}
+
+/*
+ * Cross-check the plan against the state the firmware actually left us
+ * before a single config write: every BAR inside its own leaf window, every
+ * leaf window inside its parent, everything inside the host bridge window and
+ * inside the range the user allowed. Anything wrong has to fail here, not half
+ * way through the hardware writes.
+ */
+static int check_plan(struct shim_tree *t)
+{
+	struct shim_plan *p = &t->plan;
+	int i, j;
+
+	if (p->start < t->lo || p->end > t->hi) {
+		pr_err(DRV_NAME ": plan %#llx-%#llx is outside the allowed %#llx-%#llx\n",
+		       p->start, p->end, t->lo, t->hi);
+		return -ERANGE;
+	}
+	if (p->start < (u64)t->root_res->start || p->end > (u64)t->root_res->end) {
+		pr_err(DRV_NAME ": plan %#llx-%#llx is outside the host bridge window %#llx-%#llx\n",
+		       p->start, p->end, (u64)t->root_res->start,
+		       (u64)t->root_res->end);
+		return -ERANGE;
+	}
+
+	for (i = 0; i < t->nbuses; i++) {
+		struct resource *cur = t->bus[i]->resource[2];
+
+		if (!p->wins[i].used)
+			continue;
+		if (p->wins[i].range.start % SHIM_WIN_GRAN ||
+		    (p->wins[i].range.end + 1) % SHIM_WIN_GRAN) {
+			pr_err(DRV_NAME ": window %s %#llx-%#llx is not %llu MiB granular\n",
+			       pci_name(t->bus[i]->self),
+			       p->wins[i].range.start, p->wins[i].range.end,
+			       (u64)SHIM_WIN_GRAN >> 20);
+			return -EINVAL;
+		}
+		if (!t->bus[i]->self)
+			continue;
+		pr_info(DRV_NAME ": window %s cur %#llx-%#llx -> %#llx-%#llx\n",
+			pci_name(t->bus[i]->self),
+			cur ? (u64)cur->start : 0ULL,
+			cur ? (u64)cur->end : 0ULL,
+			p->wins[i].range.start, p->wins[i].range.end);
+	}
+
+	for (i = 0; i < t->ntargets; i++) {
+		struct shim_target *tg = &t->tg[i];
+		struct shim_dev_plan *dp = NULL;
+		struct shim_win_plan *leaf;
+
+		for (j = 0; j < p->ndevs; j++) {
+			if (p->devs[j].id == i)
+				dp = &p->devs[j];
+		}
+		if (!dp) {
+			pr_err(DRV_NAME ": %s is not in the plan\n",
+			       pci_name(tg->pdev));
+			return -EINVAL;
+		}
+		if (tg->bus_idx < 0 || !p->wins[tg->bus_idx].used) {
+			pr_err(DRV_NAME ": %s has no leaf window\n",
+			       pci_name(tg->pdev));
+			return -EINVAL;
+		}
+		leaf = &p->wins[tg->bus_idx];
+		if (dp->bar1_start < leaf->range.start ||
+		    dp->bar1_start + dp->bar1_size - 1 > leaf->range.end ||
+		    (dp->bar3_size &&
+		     (dp->bar3_start < leaf->range.start ||
+		      dp->bar3_start + dp->bar3_size - 1 > leaf->range.end))) {
+			pr_err(DRV_NAME ": %s BARs do not fit their leaf window %#llx-%#llx\n",
+			       pci_name(tg->pdev), leaf->range.start,
+			       leaf->range.end);
+			return -EINVAL;
+		}
+		for (j = 0; j < tg->nsupported; j++) {
+			if (tg->supported[j] == dp->bar1_size)
+				break;
+		}
+		if (j == tg->nsupported) {
+			pr_err(DRV_NAME ": %s BAR1 %llu MiB is not a size the card supports\n",
+			       pci_name(tg->pdev), dp->bar1_size >> 20);
+			return -EOPNOTSUPP;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * Write one endpoint BAR and read it back out of config space. Reading the
+ * software copy of the resource would prove nothing, so the compare happens
+ * against what the BAR register itself answers: an unimplemented BAR reads
+ * back as zero and would otherwise look like a pin that took.
+ */
+static int pin_one_bar(struct pci_dev *dev, int resno, u64 start)
+{
+	u32 lo = 0, hi = 0;
+	int off = PCI_BASE_ADDRESS_0 + resno * 4;
+
+	pci_write_config_dword(dev, off, 0);
+	pci_write_config_dword(dev, off + 4, (u32)(start >> 32));
+	pci_write_config_dword(dev, off,
+			       (u32)start | PCI_BASE_ADDRESS_MEM_TYPE_64 |
+			       PCI_BASE_ADDRESS_MEM_PREFETCH);
+	if (pci_read_config_dword(dev, off, &lo) ||
+	    pci_read_config_dword(dev, off + 4, &hi))
+		return -EIO;
+
+	if ((((u64)hi << 32) | (lo & PCI_BASE_ADDRESS_MEM_MASK)) != start) {
+		pr_err(DRV_NAME ": %s: BAR%d reads %#llx, wanted %#llx\n",
+		       pci_name(dev), resno,
+		       ((u64)hi << 32) | (lo & PCI_BASE_ADDRESS_MEM_MASK),
+		       start);
+		return -EIO;
+	}
+	return 0;
+}
+
+static int pin_bar_pair(struct pci_dev *dev, u64 bar1, u64 bar3)
+{
+	int ret;
+
+	write_bar64(dev, 1, bar1);
+	ret = pin_one_bar(dev, 1, bar1);
+	if (bar3) {
+		write_bar64(dev, 3, bar3);
+		if (!ret)
+			ret = pin_one_bar(dev, 3, bar3);
+	}
+	return ret;
+}
+
+static int check_bridge_windows(struct shim_tree *t)
+{
 	int i, ret = 0;
 
-	cmp = first_cmp();
-	gpus[0] = pci_get_domain_bus_and_slot(0, 5, PCI_DEVFN(0, 0));
-	gpus[1] = pci_get_domain_bus_and_slot(0, 6, PCI_DEVFN(0, 0));
-	gpus[2] = cmp;
-	if (!cmp || !gpus[0] || !gpus[1]) {
-		pr_err(DRV_NAME ": mode5: expected GPUs missing\n");
-		ret = -ENODEV;
+	for (i = 0; i < t->nbuses; i++) {
+		struct pci_dev *bridge = t->bus[i]->self;
+		u32 base, limit;
+
+		if (!bridge || !t->plan.wins[i].used)
+			continue;
+		if (pci_read_config_dword(bridge, PCI_PREF_BASE_UPPER32, &base))
+			return -EIO;
+		if (pci_read_config_dword(bridge, PCI_PREF_LIMIT_UPPER32, &limit))
+			return -EIO;
+		if ((u64)base << 32 != t->plan.wins[i].range.start ||
+		    ((u64)(limit & 0xfffffff0ULL) << 32) + 0xfffff !=
+		    t->plan.wins[i].range.end) {
+			pr_err(DRV_NAME ": %s pref window reads %llx-%llx, wanted %#llx-%#llx\n",
+			       pci_name(bridge), (u64)base << 32,
+			       (u64)(limit & 0xfffffff0ULL) << 32,
+			       t->plan.wins[i].range.start,
+			       t->plan.wins[i].range.end);
+			ret = -EIO;
+		}
+	}
+	return ret;
+}
+
+static int refuse_bound(struct shim_tree *t)
+{
+	int i;
+
+	for (i = 0; i < t->ntargets; i++) {
+		struct pci_dev *dev = t->tg[i].pdev;
+
+		if (!dev->driver)
+			continue;
+		if (!force) {
+			pr_err(DRV_NAME ": %s is bound to %s; unbind it or pass force=1\n",
+			       pci_name(dev), dev->driver->name);
+			return -EBUSY;
+		}
+		pr_warn(DRV_NAME ": %s is bound to %s, continuing because force=1\n",
+			pci_name(dev), dev->driver->name);
+	}
+	return 0;
+}
+
+/*
+ * Put back the windows we detached, so that a failure halfway through leaves
+ * the tree decoding what it decoded before instead of nothing. Best effort: the
+ * registers are rewritten from what the resource tree said on the way in.
+ */
+static void restore_windows(struct shim_tree *t)
+{
+	int i;
+
+	pr_warn(DRV_NAME ": rolling the prefetchable windows back\n");
+	for (i = t->nbuses - 1; i >= 0; i--) {
+		struct resource *r = t->bus[i]->resource[2], *parent;
+
+		if (!t->old_saved[i] || !r)
+			continue;
+		if (!r->parent) {
+			r->start = t->old_win[i].start;
+			r->end = t->old_win[i].end;
+			parent = (i == 0) ? t->root_res
+					  : t->bus[t->parent[i]]->resource[2];
+			if (request_resource(parent, r))
+				pr_warn(DRV_NAME ": bus %02x window %#llx-%#llx could not be re-attached\n",
+					t->bus[i]->number,
+					t->old_win[i].start,
+					t->old_win[i].end);
+		}
+		if (t->bus[i]->self && t->old_win[i].end > t->old_win[i].start)
+			write_bridge_pref_window(t->bus[i]->self,
+						 t->old_win[i].start,
+						 t->old_win[i].end);
+	}
+	for (i = 0; i < t->ntargets; i++)
+		gpu_decode(t->tg[i].pdev, true);
+}
+
+static int resize_target(struct shim_target *tg)
+{
+	if (tg->cmp)
+		return unlock_rebar(tg->pdev, tg->bar1);
+	return a100_rebar_set_bar1(tg->pdev, tg->bar1);
+}
+
+/* Put one resource of an endpoint into the tree under its leaf window. */
+static int pin_resource(struct pci_dev *dev, int resno, u64 start, u64 size,
+			struct resource *leaf)
+{
+	struct resource *r = &dev->resource[resno];
+
+	if (r->parent)
+		release_resource(r);
+	r->start = start;
+	r->end = start + size - 1;
+	r->flags = IORESOURCE_MEM | IORESOURCE_PREFETCH | IORESOURCE_MEM_64 |
+		   PCI_BASE_ADDRESS_MEM_TYPE_64 | PCI_BASE_ADDRESS_MEM_PREFETCH;
+	return request_resource(leaf, r);
+}
+
+static int apply5(bool do_commit)
+{
+	/* Module init is single-threaded and these are far too big for the
+	 * kernel stack, so they live in the module's data segment.
+	 */
+	static struct shim_tree t;
+	static struct shim_bus_req bref[SHIM_MAX_BUS];
+	static struct shim_dev_req dreq[SHIM_MAX_DEVS];
+	static struct shim_constraints c;
+	int i, shrinks = 0, ret, stage = 0;
+
+	ret = collect_tree(&t);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < t.nbuses; i++) {
+		bref[i].id = t.bus[i]->number;
+		bref[i].parent = t.parent[i];
+	}
+	for (i = 0; i < t.ntargets; i++) {
+		memset(&dreq[i], 0, sizeof(dreq[i]));
+		dreq[i].id = i;
+		dreq[i].bus = t.tg[i].bus_idx;
+		dreq[i].bar1_size = t.tg[i].bar1;
+		dreq[i].bar3_size = t.tg[i].bar3;
+		memcpy(dreq[i].sizes, t.tg[i].supported,
+		       sizeof(u64) * t.tg[i].nsupported);
+		dreq[i].nsizes = t.tg[i].nsupported;
+	}
+
+	memset(&c, 0, sizeof(c));
+	ret = plan_bridges(&t, &c);
+	if (ret)
+		goto out;
+
+	for (i = 0; i < t.ntargets; i++) {
+		struct shim_dev_req *d = &dreq[i];
+
+		/* the ladder's ends and where the request sits on it: a card
+		 * whose bottom is higher than anyone expects is the usual
+		 * reason a layout does not close
+		 */
+		pr_info(DRV_NAME ": ask bus idx %d for %llu MiB BAR1 + %llu MiB BAR3, %d size(s) %llu MiB..%llu MiB, asked for #%d\n",
+			d->bus, d->bar1_size >> 20, d->bar3_size >> 20,
+			d->nsizes, d->nsizes ? d->sizes[0] >> 20 : 0ULL,
+			d->nsizes ? d->sizes[d->nsizes - 1] >> 20 : 0ULL,
+			shim_size_index(d));
+	}
+	pr_info(DRV_NAME ": packing %d BAR pair(s) into %#llx-%#llx, %d range(s) to keep out, %d to hold, fit=%s\n",
+		t.ntargets, t.lo, t.hi, c.nforeign, c.nhold,
+		fit_auto ? "auto" : "fixed");
+
+	ret = shim_pack_fit(bref, t.nbuses, dreq, t.ntargets, &c, t.lo, t.hi,
+			    fit_auto, &t.plan, &shrinks);
+	if (ret == SHIM_ENOSPC) {
+		struct shim_range gap;
+		shim_u64 widest, least = 0;
+
+		for (i = 0; i < t.ntargets; i++) {
+			/* the bottom of the ladder: the most this card can
+			 * ever be reduced to, requested or not
+			 */
+			least += dreq[i].nsizes ?
+				dreq[i].sizes[dreq[i].nsizes - 1] : 0;
+			least += dreq[i].bar3_size;
+		}
+		pr_err(DRV_NAME ": no layout fits %#llx-%#llx with %s sizes; the cards stay as they are\n",
+		       t.lo, t.hi, fit_auto ? "the smallest supported" : "the requested");
+		pr_err(DRV_NAME ": the BARs alone are %llu MiB; at the bottom of every ladder they would be %llu MiB\n",
+		       asked_bytes(&t) >> 20, least >> 20);
+		widest = shim_largest_gap(&c, t.lo, t.hi, &gap);
+		if (widest)
+			pr_err(DRV_NAME ": the %d reserved range(s) leave %#llx-%#llx, %llu MiB of it\n",
+			       c.nforeign + c.noutside, gap.start, gap.end,
+			       widest >> 20);
+		else
+			pr_err(DRV_NAME ": the %d reserved range(s) leave nothing at all inside %#llx-%#llx\n",
+			       c.nforeign + c.noutside, t.lo, t.hi);
+		goto out;
+	}
+	if (ret) {
+		pr_err(DRV_NAME ": packing failed (%d)\n", ret);
 		goto out;
 	}
 
-	top_bus = find_top_bus(cmp->bus);
-	top_win = top_bus->resource[2];
-	root_win = top_win ? top_win->parent : NULL;
-	if (!top_win || !root_win) {
-		pr_err(DRV_NAME ": mode5: top/root window missing\n");
-		ret = -ENODEV;
+	print_plan(&t, shrinks);
+	ret = check_plan(&t);
+	if (ret)
 		goto out;
-	}
-
-	for (i = 0; i < ARRAY_SIZE(win5_pins); i++) {
-		struct pci_bus *pb = pci_find_bus(0, win5_pins[i].bus);
-		struct resource *pw = pb ? pb->resource[2] : NULL;
-
-		wp = &win5_pins[i];
-		pr_info(DRV_NAME ": mode5 plan bus %02x win %#llx-%#llx (cur %#llx-%#llx)\n",
-			wp->bus, wp->start, wp->end,
-			pw ? (unsigned long long)pw->start : 0ULL,
-			pw ? (unsigned long long)pw->end : 0ULL);
-		min_start = min_t(u64, min_start, wp->start);
-		max_end = max_t(u64, max_end, wp->end);
-	}
-	for (i = 0; i < ARRAY_SIZE(bar5_pins); i++)
-		pr_info(DRV_NAME ": mode5 plan %02x:%02x.%d BAR%d %#llx+%#llx\n",
-			bar5_pins[i].bus,
-			PCI_SLOT(bar5_pins[i].devfn),
-			PCI_FUNC(bar5_pins[i].devfn),
-			bar5_pins[i].resno,
-			bar5_pins[i].start, bar5_pins[i].size);
-
-	if (min_start < root_win->start || max_end > root_win->end) {
-		pr_err(DRV_NAME ": mode5 plan %#llx-%#llx outside root %#llx-%#llx\n",
-		       (u64)min_start, (u64)max_end,
-		       (u64)root_win->start, (u64)root_win->end);
-		ret = -ERANGE;
-		goto out;
-	}
 
 	if (!do_commit) {
 		pr_info(DRV_NAME ": mode5 dry-run only (commit=1 to apply)\n");
 		goto out;
 	}
 
-	/* 1. wake the cards and turn memory decode off */
-	for (i = 0; i < 3; i++) {
-		if (pci_set_power_state(gpus[i], PCI_D0))
-			pr_warn(DRV_NAME ": mode5: %s could not force D0\n",
-				pci_name(gpus[i]));
-		gpu_decode(gpus[i], false);
+	ret = refuse_bound(&t);
+	if (ret)
+		goto out;
+
+	/* 1. wake the cards and stop decoding while the windows move */
+	for (i = 0; i < t.ntargets; i++) {
+		if (pci_set_power_state(t.tg[i].pdev, PCI_D0))
+			pr_warn(DRV_NAME ": %s could not force D0\n",
+				pci_name(t.tg[i].pdev));
+		gpu_decode(t.tg[i].pdev, false);
 	}
 	msleep(20);
 
 	/* 2. resize the BARs themselves in config space */
-	for (i = 0; i < 2; i++) {
-		ret = a100_rebar_set_bar1(gpus[i], BAR5_A100_128G);
-		if (ret)
+	for (i = 0; i < t.ntargets; i++) {
+		ret = resize_target(&t.tg[i]);
+		if (ret) {
+			pr_err(DRV_NAME ": %s resize to %llu MiB failed %d\n",
+			       pci_name(t.tg[i].pdev), t.tg[i].bar1 >> 20, ret);
 			goto out;
-	}
-	ret = prepare_gpu(cmp, true);
-	if (ret) {
-		pr_err(DRV_NAME ": mode5: CMP resize failed %d\n", ret);
-		goto out;
+		}
 	}
 
-	/* 3. detach old prefetchable bridge windows, children first */
-	for (i = ARRAY_SIZE(win5_pins) - 1; i >= 0; i--) {
-		bus = pci_find_bus(0, win5_pins[i].bus);
-		if (!bus)
+	/* 3. detach the old prefetchable windows, children first, remembering
+	 *    what they were: if anything below fails we put them back rather
+	 *    than leave the tree half rewritten
+	 */
+	stage = 1;
+	for (i = t.nbuses - 1; i >= 0; i--) {
+		struct resource *r = t.bus[i]->resource[2];
+
+		if (!r)
 			continue;
-		r = bus->resource[2];
-		if (r && r->parent)
+		t.old_win[i].start = (u64)r->start;
+		t.old_win[i].end = (u64)r->end;
+		t.old_saved[i] = 1;
+		if (r->parent)
 			release_resource(r);
+	}
+	for (i = 0; i < t.ntargets; i++) {
+		pci_release_resource(t.tg[i].pdev, 1);
+		pci_release_resource(t.tg[i].pdev, 3);
 	}
 
 	/* 4. re-attach the planned windows, parents first */
-	for (i = 0; i < ARRAY_SIZE(win5_pins); i++) {
-		struct resource *parent;
+	for (i = 0; i < t.nbuses; i++) {
+		struct resource *r = t.bus[i]->resource[2], *parent;
 
-		bus = pci_find_bus(0, win5_pins[i].bus);
-		if (!bus) {
-			pr_err(DRV_NAME ": mode5: bus %02x gone\n",
-			       win5_pins[i].bus);
+		if (!r) {
+			pr_err(DRV_NAME ": %s has no prefetchable window\n",
+			       pci_name(t.bus[i]->self));
 			ret = -ENODEV;
 			goto out;
 		}
-		r = bus->resource[2];
-		r->start = win5_pins[i].start;
-		r->end = win5_pins[i].end;
+		r->start = t.plan.wins[i].range.start;
+		r->end = t.plan.wins[i].range.end;
 		r->flags &= ~(IORESOURCE_UNSET | IORESOURCE_STARTALIGN);
 		r->flags |= IORESOURCE_MEM | IORESOURCE_PREFETCH |
 			    IORESOURCE_MEM_64;
-		parent = (i == 0) ? root_win : bus->parent->resource[2];
+		parent = (i == 0) ? t.root_res : t.bus[t.parent[i]]->resource[2];
 		ret = request_resource(parent, r);
 		if (ret) {
-			pr_err(DRV_NAME ": mode5: bus %02x insert %#llx-%#llx failed %d\n",
-			       win5_pins[i].bus, win5_pins[i].start,
-			       win5_pins[i].end, ret);
+			pr_err(DRV_NAME ": bus %02x insert %#llx-%#llx failed %d\n",
+			       t.bus[i]->number, t.plan.wins[i].range.start,
+			       t.plan.wins[i].range.end, ret);
 			goto out;
 		}
 	}
 
-	/* 5. pin the GPU BARs inside their leaf windows */
-	for (i = 0; i < ARRAY_SIZE(bar5_pins); i++) {
-		const struct bar5_pin *bp = &bar5_pins[i];
-		struct pci_dev *dev;
+	/* 5. pin the BARs inside their leaf windows */
+	for (i = 0; i < t.ntargets; i++) {
+		struct shim_target *tg = &t.tg[i];
+		struct resource *leaf = t.bus[tg->bus_idx]->resource[2];
 
-		dev = pci_get_domain_bus_and_slot(0, bp->bus, bp->devfn);
-		if (!dev) {
-			pr_err(DRV_NAME ": mode5: %02x:%02x.%d gone\n",
-			       bp->bus, PCI_SLOT(bp->devfn),
-			       PCI_FUNC(bp->devfn));
-			ret = -ENODEV;
-			goto out;
-		}
-		r = &dev->resource[bp->resno];
-		if (r->parent)
-			release_resource(r);
-		r->start = bp->start;
-		r->end = bp->start + bp->size - 1;
-		r->flags = IORESOURCE_MEM | IORESOURCE_PREFETCH |
-			   IORESOURCE_MEM_64 |
-			   PCI_BASE_ADDRESS_MEM_TYPE_64 |
-			   PCI_BASE_ADDRESS_MEM_PREFETCH;
-		ret = request_resource(dev->bus->resource[2], r);
-		pci_dev_put(dev);
+		ret = pin_resource(tg->pdev, 1, tg->bar1_start, tg->bar1, leaf);
+		if (!ret && tg->bar3)
+			ret = pin_resource(tg->pdev, 3, tg->bar3_start,
+					   tg->bar3, leaf);
 		if (ret) {
-			pr_err(DRV_NAME ": mode5: pin BAR%d of %02x:%02x.%d failed %d\n",
-			       bp->resno, bp->bus, PCI_SLOT(bp->devfn),
-			       PCI_FUNC(bp->devfn), ret);
+			pr_err(DRV_NAME ": %s pin failed %d\n",
+			       pci_name(tg->pdev), ret);
 			goto out;
 		}
 	}
 
 	/* 6. 32-bit BAR0 layout (only needed at boot; live runs keep it) */
-	{
-		struct pci_dev *a = gpus[0];
+	if (!t.tg[0].pdev->resource[0].parent) {
+		for (i = 0; i < t.ntargets; i++) {
+			struct resource *r0 = &t.tg[i].pdev->resource[0];
 
-		if (!a->resource[0].parent) {
-			for (i = 0; i < 2; i++) {
-				r = &gpus[i]->resource[0];
-				if (r->parent)
-					pci_release_resource(gpus[i], 0);
-				r->start = 0;
-				r->end = (16ULL << 20) - 1;
-				r->flags |= IORESOURCE_MEM |
-					    IORESOURCE_SIZEALIGN;
-			}
-			if (top_bus->resource[1] &&
-			    top_bus->resource[1]->parent) {
-				ret = apply_mem_layout(top_bus,
-						       top_bus->resource[1]->parent);
-				pr_info(DRV_NAME ": mode5: mem layout -> %d\n",
-					ret);
-				if (ret)
-					goto out;
-			}
+			if (r0->parent)
+				pci_release_resource(t.tg[i].pdev, 0);
+			r0->start = 0;
+			r0->end = (16ULL << 20) - 1;
+			r0->flags |= IORESOURCE_MEM | IORESOURCE_SIZEALIGN;
+		}
+		if (t.top->resource[1] && t.top->resource[1]->parent) {
+			ret = apply_mem_layout(t.top, t.top->resource[1]->parent);
+			pr_info(DRV_NAME ": 32-bit layout -> %d\n", ret);
+			if (ret)
+				goto out;
 		}
 	}
 
-	/* 7. let the core pick up anything still unclaimed (BAR0s) */
-	pci_bus_assign_resources(top_bus);
+	/* 7. let the core pick up anything still unclaimed */
+	pci_bus_assign_resources(t.top);
 
-	/* 8. push the pinned addresses and windows into the hardware */
-	for (i = 0; i < ARRAY_SIZE(bar5_pins); i++) {
-		const struct bar5_pin *bp = &bar5_pins[i];
-		struct pci_dev *dev;
+	/* 8. push the planned addresses and windows into the hardware */
+	for (i = 0; i < t.ntargets; i++) {
+		struct shim_target *tg = &t.tg[i];
 
-		dev = pci_get_domain_bus_and_slot(0, bp->bus, bp->devfn);
-		if (!dev)
-			continue;
-		write_bar64(dev, bp->resno, bp->start);
-		pci_dev_put(dev);
+		ret = pin_bar_pair(tg->pdev, tg->bar1_start, tg->bar3);
+		if (ret)
+			goto out;
 	}
-	for (i = 0; i < ARRAY_SIZE(win5_pins); i++) {
+	for (i = 0; i < t.nbuses; i++) {
 		struct resource *mw;
 
-		bus = pci_find_bus(0, win5_pins[i].bus);
-		if (!bus || !bus->self)
+		if (!t.bus[i]->self || !t.plan.wins[i].used)
 			continue;
 		/* the core skips register writes for windows that keep a
 		 * parent, so push the 32-bit BAR0 windows too */
-		mw = bus->resource[1];
+		mw = t.bus[i]->resource[1];
 		if (mw)
-			write_bridge_mem_window(bus->self, mw->start, mw->end);
-		write_bridge_pref_window(bus->self,
-					 win5_pins[i].start,
-					 win5_pins[i].end);
+			write_bridge_mem_window(t.bus[i]->self, mw->start,
+						mw->end);
+		write_bridge_pref_window(t.bus[i]->self,
+					 t.plan.wins[i].range.start,
+					 t.plan.wins[i].range.end);
 	}
 
 	/* 9. decode on and verify */
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < t.ntargets; i++) {
+		struct shim_target *tg = &t.tg[i];
 		u16 cmd = 0;
 
-		gpu_decode(gpus[i], true);
-		pci_read_config_word(gpus[i], PCI_COMMAND, &cmd);
-		pr_info(DRV_NAME ": mode5 verify %s BAR1 %#llx-%#llx flags %#lx BAR3 %#llx-%#llx cmd %#x\n",
-			pci_name(gpus[i]),
-			(u64)gpus[i]->resource[1].start,
-			(u64)gpus[i]->resource[1].end,
-			gpus[i]->resource[1].flags,
-			(u64)gpus[i]->resource[3].start,
-			(u64)gpus[i]->resource[3].end,
-			cmd);
+		gpu_decode(tg->pdev, true);
+		pci_read_config_word(tg->pdev, PCI_COMMAND, &cmd);
+		pr_info(DRV_NAME ": verify %s BAR1 %#llx-%#llx flags %#lx BAR3 %#llx-%#llx cmd %#x\n",
+			pci_name(tg->pdev),
+			(u64)tg->pdev->resource[1].start,
+			(u64)tg->pdev->resource[1].end,
+			tg->pdev->resource[1].flags,
+			(u64)tg->pdev->resource[3].start,
+			(u64)tg->pdev->resource[3].end, cmd);
 	}
+	if (!ret)
+		ret = check_bridge_windows(&t);
 
 out:
-	pci_dev_put(gpus[0]);
-	pci_dev_put(gpus[1]);
-	pci_dev_put(cmp);
+	/* A failure after the windows came down must not leave the subtree
+	 * decoding nothing.
+	 */
+	if (ret && do_commit && stage)
+		restore_windows(&t);
+	tree_put(&t);
 	return ret;
 }
+
+
 
 static int fix_a100_flags(void)
 {
@@ -1513,6 +2429,34 @@ static int __init cmp_rebar_shim_init(void)
 {
 	struct pci_dev *dev = NULL;
 	int found = 0;
+
+	n_cmp_ids = parse_ids(cmp_devices, cmp_ids, ARRAY_SIZE(cmp_ids));
+	n_peer_ids = parse_ids(peer_devices, peer_ids, ARRAY_SIZE(peer_ids));
+	if (!n_cmp_ids && !n_peer_ids) {
+		pr_err(DRV_NAME ": no device IDs given (cmp_devices=%s peer_devices=%s)\n",
+		       cmp_devices, peer_devices);
+		return -EINVAL;
+	}
+	if (!bar1_gib || !is_power_of_2(bar1_gib)) {
+		pr_err(DRV_NAME ": bar1_gib=%llu: each CMP needs a power-of-two BAR1 in GiB\n",
+		       bar1_gib);
+		return -EINVAL;
+	}
+	if (!bar3_mib || !is_power_of_2(bar3_mib)) {
+		pr_err(DRV_NAME ": bar3_mib=%llu: BAR3 has to be a power of two in MiB\n",
+		       bar3_mib);
+		return -EINVAL;
+	}
+	/* A box with no peers in it never looks at peer_bar1_gib, and a box
+	 * with peers cannot be laid out without it: check it against the
+	 * cards the ID lists can actually match.
+	 */
+	if ((n_peer_ids || peer_class) &&
+	    (!peer_bar1_gib || !is_power_of_2(peer_bar1_gib))) {
+		pr_err(DRV_NAME ": peer_bar1_gib=%llu: each peer needs a power-of-two BAR1 in GiB (0 to mean there are no peers, with peer_devices= and peer_class=0)\n",
+		       peer_bar1_gib);
+		return -EINVAL;
+	}
 
 	if (mode == 5)
 		return apply5(commit);
@@ -1544,6 +2488,12 @@ static int __init cmp_rebar_shim_init(void)
 	}
 
 	pr_info(DRV_NAME ": %d CMP device(s) probed\n", found);
+
+	/* The same plan mode 5 would write, without touching anything: this is
+	 * how the packing gets checked on a machine before anyone dares to
+	 * commit it.
+	 */
+	apply5(false);
 	return 0;
 }
 
@@ -1557,5 +2507,6 @@ module_exit(cmp_rebar_shim_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("cmp-rebar-shim contributors");
-MODULE_DESCRIPTION("Runtime 64G BAR1 window shim for NVIDIA CMP 170HX");
-MODULE_VERSION("0.1.2");
+MODULE_DESCRIPTION("Runtime BAR1/BAR3 layout shim for NVIDIA CMP 170HX and large-BAR peers");
+MODULE_VERSION("0.2.0");
+
