@@ -555,6 +555,246 @@ static void test_impossible(void)
 	}
 }
 
+/*
+ * A bridge subtree we cannot reprogram: the window for the bus it sits on, not
+ * just the top window, has to keep covering it, or the device behind that port
+ * stops being reachable the moment the windows are rewritten.
+ */
+static void test_unmoved_subtree(void)
+{
+	struct shim_bus_req buses[] = { { 1, -1 }, { 2, 0 }, { 3, 1 } };
+	struct shim_dev_req devs[1];
+	struct shim_constraints c;
+	struct shim_plan p;
+	shim_u64 sizes[] = { 64 * GiB, 32 * GiB, 16 * GiB, 8 * GiB };
+	shim_u64 keep_start = 100 * GiB, keep_end = 128 * GiB - 1;
+	int nbuses = ARRAY_SIZE(buses);
+	int shrinks = -1, ret;
+
+	printf("unmoved port: the leaf window has to reach over it too\n");
+
+	req(&devs[0], 0x0100, 2, sizes[0], 32 * MiB, sizes, 4);
+	memset(&c, 0, sizeof(c));
+	c.foreign[0].range.start = keep_start;
+	c.foreign[0].range.end = keep_end;
+	c.foreign[0].bus = 2;		/* the leaf bus the port hangs off */
+	c.foreign[0].must_cover = 1;
+	c.nforeign = 1;
+
+	ret = shim_pack_fit(buses, nbuses, devs, 1, &c, 63 * GiB, 512 * GiB - 1,
+			    1, &p, &shrinks);
+	expect_valid("unmoved port", ret, buses, nbuses, devs, 1, &c, &p, 0);
+	if (ret != SHIM_OK)
+		return;
+	dump_plan("unmoved", &p);
+
+	/* The BARs would land above 128 GiB because the range is in the way, so
+	 * only a window that was grown on purpose reaches down to it. The top
+	 * window does that trivially; the leaf is the one that matters.
+	 */
+	CHECK(p.wins[2].range.start <= keep_start &&
+	      p.wins[2].range.end >= keep_end,
+	      "leaf window %#llx-%#llx does not cover %#llx-%#llx",
+	      p.wins[2].range.start, p.wins[2].range.end, keep_start, keep_end);
+	CHECK(p.devs[0].bar1_start >= keep_end,
+	      "BAR1 %#llx was placed over the range it must avoid",
+	      p.devs[0].bar1_start);
+
+	/* Nobody may hold it, yet it has to be covered: contradiction. */
+	c.foreign[0].bus = -1;
+	ret = shim_pack_fit(buses, nbuses, devs, 1, &c, 63 * GiB, 512 * GiB - 1,
+			    1, &p, &shrinks);
+	c.foreign[0].bus = 2;
+	CHECK(ret == SHIM_EINVAL,
+	      "expected EINVAL for must_cover on a range no window may hold, got %d",
+	      ret);
+}
+
+/*
+ * An aperture with a hole in it that no window of ours may ever cover - another
+ * root port's prefetchable range. Laying the BARs out in one pass walks them
+ * over the hole, and the window in front of them would then decode somebody
+ * else's addresses; the packer has to treat the hole as a wall and use the
+ * space above it instead of shrinking every card to squeeze under it.
+ */
+static void test_foreign_hole(void)
+{
+	struct shim_bus_req buses[] = { { 1, -1 }, { 2, 0 }, { 3, 1 } };
+	struct shim_dev_req devs[2];
+	struct shim_constraints c;
+	struct shim_plan p;
+	shim_u64 sizes[] = { 32 * GiB, 16 * GiB };
+	int nbuses = ARRAY_SIZE(buses);
+	int shrinks = -1, ret, i;
+
+	printf("foreign hole: 2x32G around a 32G range that is not ours\n");
+
+	for (i = 0; i < 2; i++)
+		req(&devs[i], 0x0100 + i, 2, sizes[0], 32 * MiB, sizes, 2);
+
+	memset(&c, 0, sizeof(c));
+	c.foreign[0].range.start = 96 * GiB;
+	c.foreign[0].range.end = 128 * GiB - 1;
+	c.foreign[0].bus = -1;		/* no window of ours may decode it */
+	c.nforeign = 1;
+
+	ret = shim_pack_fit(buses, nbuses, devs, 2, &c, 63 * GiB, 320 * GiB - 1,
+			    1, &p, &shrinks);
+	expect_valid("foreign hole", ret, buses, nbuses, devs, 2, &c, &p, 1);
+	if (ret != SHIM_OK)
+		return;
+	dump_plan("hole", &p);
+
+	/* Under the wall there is room for one 32 GiB BAR and nothing else: the
+	 * only layout that keeps both cards at full size is above it. Halving
+	 * both to 16 GiB to hide under the hole would be the wrong answer.
+	 */
+	for (i = 0; i < 2; i++)
+		CHECK(p.devs[i].bar1_size == sizes[0],
+		      "dev %d was shrunk to %llu GiB, it fits at full size",
+		      p.devs[i].id, p.devs[i].bar1_size / GiB);
+	CHECK(p.start > 128 * GiB - 1, "top window starts at %#llx, over the hole",
+	      p.start);
+	CHECK(shrinks == 0, "expected no shrink, got %d", shrinks);
+}
+
+/* The little helpers the module uses to decide what is a constraint at all. */
+static void test_range_helpers(void)
+{
+	struct shim_constraints c;
+	struct shim_range r, gap;
+	shim_u64 wide;
+
+	printf("range helpers and the gap report\n");
+
+	r.start = 128 * GiB;
+	r.end = 192 * GiB - 1;
+	CHECK(shim_range_touches(&r, 0, 512 * GiB), "a range inside touches");
+	CHECK(shim_range_within(&r, 0, 512 * GiB), "a range inside is within");
+	CHECK(!shim_range_within(&r, 160 * GiB, 512 * GiB),
+	      "a range below the aperture is not within it");
+	CHECK(!shim_range_touches(&r, 256 * GiB, 512 * GiB),
+	      "a range below the aperture does not touch it");
+	CHECK(shim_range_touches(&r, 64 * GiB, 160 * GiB), "an overlapping range touches");
+	CHECK(!shim_range_within(&r, 64 * GiB, 160 * GiB),
+	      "an overlapping range is not contained");
+	/* The 32-bit window of an unmoved port, next to the 56 GiB aperture the
+	 * production box has: not a constraint, and asking the top window to
+	 * reach over it would make the whole layout impossible.
+	 */
+	r.start = 0x9c000000ULL;
+	r.end = 0x9dffffffULL;
+	CHECK(!shim_range_touches(&r, 0xe20000000ULL, 0x7fffffffffULL),
+	      "a 32-bit window is not a constraint on the 56 GiB aperture");
+
+	memset(&c, 0, sizeof(c));
+	wide = shim_largest_gap(&c, 64 * GiB, 320 * GiB - 1, &gap);
+	CHECK(wide == 256 * GiB, "an unconstrained aperture is 256 GiB, got %llu MiB",
+	      wide / MiB);
+	CHECK(gap.start == 64 * GiB && gap.end == 320 * GiB - 1,
+	      "expected the whole aperture, got %#llx-%#llx", gap.start, gap.end);
+
+	c.foreign[0].range.start = 64 * GiB;
+	c.foreign[0].range.end = 224 * GiB - 1;	/* 160 GiB eaten from the bottom */
+	c.foreign[0].bus = -1;
+	c.nforeign = 1;
+	wide = shim_largest_gap(&c, 64 * GiB, 320 * GiB - 1, &gap);
+	CHECK(wide == 96 * GiB, "expected 96 GiB above the reserved range, got %llu MiB",
+	      wide / MiB);
+	CHECK(gap.start == 224 * GiB && gap.end == 320 * GiB - 1,
+	      "expected the gap above it, got %#llx-%#llx", gap.start, gap.end);
+
+	c.outside[0].start = 256 * GiB;
+	c.outside[0].end = 288 * GiB - 1;		/* and a hole in what is left */
+	c.noutside = 1;
+	wide = shim_largest_gap(&c, 64 * GiB, 320 * GiB - 1, &gap);
+	CHECK(wide == 32 * GiB, "expected 32 GiB between the two, got %llu MiB",
+	      wide / MiB);
+	CHECK(gap.start == 224 * GiB && gap.end == 256 * GiB - 1,
+	      "expected the block between them, got %#llx-%#llx", gap.start, gap.end);
+
+	c.outside[1].start = 64 * GiB;		/* everything eaten */
+	c.outside[1].end = 320 * GiB - 1;
+	c.noutside = 2;
+	wide = shim_largest_gap(&c, 64 * GiB, 320 * GiB - 1, &gap);
+	CHECK(wide == 0, "expected nothing left, got %llu MiB", wide / MiB);
+}
+
+/*
+ * The production box with the constraints the firmware actually leaves: the
+ * iGPU aperture under the host bridge window, an unmoved switch port whose
+ * window keeps its address, and the 32-bit prefetch window of a port with no
+ * GPU behind it, which the module drops before calling (see add_avoid).
+ */
+static void test_prod_box_constrained(void)
+{
+	static const struct shim_bus_req buses[] = {
+		{ 0x00, -1 }, { 0x01, 0 }, { 0x02, 1 }, { 0x04, 2 }, { 0x05, 3 },
+		{ 0x06, 2 }, { 0x07, 2 }, { 0x08, 6 }, { 0x09, 7 },
+	};
+	struct shim_dev_req devs[3];
+	struct shim_constraints c;
+	struct shim_plan p;
+	shim_u64 lad[12];
+	shim_u64 keep_start = 0x6100000000ULL, keep_end = 0x61ffffffffULL;
+	int nbuses = ARRAY_SIZE(buses);
+	int shrinks = -1, ret, i;
+
+	printf("production box, with what the firmware left in the way\n");
+
+	for (i = 0; i < 12; i++)
+		lad[i] = 128 * GiB >> i;
+
+	req(&devs[0], 0x0500, 4, 128 * GiB, 32 * MiB, lad, 12);
+	req(&devs[1], 0x0600, 5, 128 * GiB, 32 * MiB, lad, 12);
+	req(&devs[2], 0x0900, 8, 64 * GiB, 32 * MiB, lad + 1, 11);
+
+	memset(&c, 0, sizeof(c));
+	/* another root port's aperture, below where the BARs go: 56 GiB..64 GiB */
+	c.foreign[0].range.start = 0xe20000000ULL;
+	c.foreign[0].range.end = 0x1000000000ULL - 1;
+	c.foreign[0].bus = -1;
+	/* a switch port we do not reprogram, on the CMP's leaf bus */
+	c.foreign[1].range.start = keep_start;
+	c.foreign[1].range.end = keep_end;
+	c.foreign[1].bus = 8;
+	c.foreign[1].must_cover = 1;
+	c.nforeign = 2;
+
+	ret = shim_pack_fit(buses, nbuses, devs, 3, &c, 0xe20000000ULL,
+			    0x7fffffffffULL, 1, &p, &shrinks);
+	expect_valid("constrained box", ret, buses, nbuses, devs, 3, &c, &p, 0);
+	if (ret != SHIM_OK) {
+		printf("      pack returned %d\n", ret);
+		return;
+	}
+	dump_plan("constrained box", &p);
+
+	CHECK(shrinks == 0, "the reserved ranges are nowhere near the BARs, %d shrink(s)",
+	      shrinks);
+	CHECK(p.start == 0x1ffe000000ULL && p.end == 0x7fffffffffULL,
+	      "expected the plan the box boots with, got %#llx-%#llx",
+	      p.start, p.end);
+	CHECK(p.wins[8].range.start <= keep_start &&
+	      p.wins[8].range.end >= keep_end,
+	      "the CMP leaf window %#llx-%#llx dropped the port at %#llx",
+	      p.wins[8].range.start, p.wins[8].range.end, keep_start);
+
+	/* The 32-bit window below the aperture: impossible to reach over, and
+	 * the reason add_avoid() must not hand it to the packer at all.
+	 */
+	c.foreign[2].range.start = 0x9c000000ULL;
+	c.foreign[2].range.end = 0x9dffffffULL;
+	c.foreign[2].bus = 2;
+	c.foreign[2].must_cover = 1;
+	c.nforeign = 3;
+	ret = shim_pack_fit(buses, nbuses, devs, 3, &c, 0xe20000000ULL,
+			    0x7fffffffffULL, 1, &p, &shrinks);
+	CHECK(ret == SHIM_ENOSPC,
+	      "expected ENOSPC when a window outside the aperture must be covered, got %d",
+	      ret);
+}
+
 int main(void)
 {
 	printf("shim_plan unit tests\n");
@@ -562,12 +802,16 @@ int main(void)
 
 	test_mixed_tree();
 	test_prod_box();
+	test_prod_box_constrained();
 	test_three_cmp();
 	test_auto_shrink();
 	test_no_shrink_fails();
 	test_fragmented_aperture();
 	test_shared_bus();
 	test_sibling_window();
+	test_unmoved_subtree();
+	test_foreign_hole();
+	test_range_helpers();
 	test_two_on_one_port();
 	test_impossible();
 

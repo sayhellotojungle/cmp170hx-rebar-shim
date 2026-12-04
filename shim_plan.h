@@ -80,8 +80,9 @@ struct shim_bus_req {
 /*
  * A range that belongs to a device we do not move, somewhere in our subtree.
  * @bus is the deepest window we program that may contain it (its ancestors may
- * too); -1 means none may. @must_cover asks the top window to reach over it,
- * which is how a sibling bridge window we cannot move widens the top window.
+ * too); -1 means none may. @must_cover asks for the window at @bus, and every
+ * window above it, to keep covering the range: that is how a bridge subtree we
+ * cannot move survives while everything around it is rewritten.
  */
 struct shim_foreign {
 	struct shim_range range;
@@ -149,6 +150,25 @@ static inline shim_u64 shim_align_down(shim_u64 v, shim_u64 a)
 static inline int shim_overlap(struct shim_range a, struct shim_range b)
 {
 	return a.end >= b.start && b.end >= a.start;
+}
+
+/* Does @r touch [base, limit] at all? A range that does not can never collide
+ * with a window or a BAR placed inside the aperture, so it is no constraint.
+ */
+static inline int shim_range_touches(const struct shim_range *r, shim_u64 base,
+				     shim_u64 limit)
+{
+	return r->end >= base && r->start <= limit;
+}
+
+/* Is @r completely inside [base, limit]? Only then can a window confined to
+ * the aperture reach over it; asking for that of a range that pokes out, or
+ * sits entirely below or above it, is impossible rather than merely tight.
+ */
+static inline int shim_range_within(const struct shim_range *r, shim_u64 base,
+				    shim_u64 limit)
+{
+	return r->start >= base && r->end <= limit;
 }
 
 /* Is @anc an ancestor of, or identical to, @idx? */
@@ -297,6 +317,31 @@ static inline const struct shim_dev_req *shim_find_req(const struct shim_dev_req
 	return NULL;
 }
 
+/* Grow the window at @win and every window above it until @r fits inside all of
+ * them: a bridge has to decode whatever is behind it, at every level.
+ */
+static inline int shim_fold_win(struct shim_plan *out,
+				const struct shim_bus_req *buses, int nbuses,
+				int win, struct shim_range r)
+{
+	int depth;
+
+	for (depth = 0; win >= 0; depth++, win = buses[win].parent) {
+		if (depth > nbuses)
+			return SHIM_EINVAL;	/* parent cycle */
+		if (!out->wins[win].used) {
+			out->wins[win].used = 1;
+			out->wins[win].range = r;
+			continue;
+		}
+		if (r.start < out->wins[win].range.start)
+			out->wins[win].range.start = r.start;
+		if (r.end > out->wins[win].range.end)
+			out->wins[win].range.end = r.end;
+	}
+	return SHIM_OK;
+}
+
 /*
  * Re-check a plan: alignment, containment, bridge granularity, that no BAR and
  * no window sits on a range owned by somebody else, that a device's two BARs
@@ -419,12 +464,20 @@ static inline int shim_plan_validate(const struct shim_bus_req *buses,
 	}
 
 	for (i = 0; i < c->nforeign; i++) {
+		int win;
+
 		if (!c->foreign[i].must_cover)
 			continue;
-		if (!p->wins[0].used)
+		/* A subtree we do not reprogram has to keep being decoded by
+		 * the window of the bus it sits on, and therefore by every
+		 * window above it. Asking for that of a range no window of
+		 * ours may ever hold is a contradiction.
+		 */
+		win = c->foreign[i].bus;
+		if (win < 0 || !p->wins[win].used)
 			return SHIM_EINVAL;
-		if (c->foreign[i].range.start < p->wins[0].range.start ||
-		    c->foreign[i].range.end > p->wins[0].range.end)
+		if (c->foreign[i].range.start < p->wins[win].range.start ||
+		    c->foreign[i].range.end > p->wins[win].range.end)
 			return SHIM_EINVAL;
 	}
 
@@ -463,9 +516,9 @@ static inline int shim_pack(const struct shim_bus_req *buses, int nbuses,
 			    struct shim_plan *out)
 {
 	int order[SHIM_MAX_DEVS];
-	int i, j, k, n, pos, depth, ret;
+	int i, j, k, n, pos, ret;
 	shim_u64 cursor, b1, b3, a1, a3;
-	struct shim_range r, s;
+	struct shim_range r;
 
 	if (!shim_valid_tree(buses, nbuses) ||
 	    !shim_valid_devs(devs, ndevs, nbuses) ||
@@ -564,23 +617,9 @@ static inline int shim_pack(const struct shim_bus_req *buses, int nbuses,
 		p->bar3_start = d->bar3_size ? b3 : 0;
 
 		/* Fold into the endpoint's window and every ancestor. */
-		j = d->bus;
-		for (depth = 0; j >= 0; depth++, j = buses[j].parent) {
-			if (depth > nbuses)
-				return SHIM_EINVAL;	/* parent cycle */
-			s = out->wins[j].range;
-			if (!out->wins[j].used) {
-				s.start = r.start;
-				s.end = r.end;
-				out->wins[j].used = 1;
-			} else {
-				if (r.start < s.start)
-					s.start = r.start;
-				if (r.end > s.end)
-					s.end = r.end;
-			}
-			out->wins[j].range = s;
-		}
+		ret = shim_fold_win(out, buses, nbuses, d->bus, r);
+		if (ret)
+			return ret;
 
 		cursor = r.end + 1;
 		if (cursor <= r.end)	/* wrapped */
@@ -588,28 +627,27 @@ static inline int shim_pack(const struct shim_bus_req *buses, int nbuses,
 		out->ndevs = n + 1;
 	}
 
-	/* Ranges of devices we do not move but that sit behind our bridges:
-	 * the window we program for that bus, and every window above it, has
-	 * to keep covering them.
+	/* Ranges of devices we do not move but that sit behind our bridges: the
+	 * window we program for that bus, and every window above it, has to keep
+	 * covering them. A hold names the window outright; a must_cover foreign
+	 * is the same demand plus the promise that no BAR goes near it, which is
+	 * what every foreign range already gives us.
 	 */
 	for (i = 0; i < c->nhold; i++) {
-		j = c->hold[i].bus;
-		s = c->hold[i].range;
-		for (depth = 0; j >= 0; depth++, j = buses[j].parent) {
-			if (depth > nbuses)
-				return SHIM_EINVAL;	/* parent cycle */
-			if (!out->wins[j].used) {
-				out->wins[j].range = s;
-				out->wins[j].used = 1;
-				continue;
-			}
-			r = out->wins[j].range;
-			if (s.start < r.start)
-				r.start = s.start;
-			if (s.end > r.end)
-				r.end = s.end;
-			out->wins[j].range = r;
-		}
+		ret = shim_fold_win(out, buses, nbuses, c->hold[i].bus,
+				    c->hold[i].range);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < c->nforeign; i++) {
+		if (!c->foreign[i].must_cover)
+			continue;
+		if (c->foreign[i].bus < 0)
+			return SHIM_EINVAL;	/* nothing may hold it */
+		ret = shim_fold_win(out, buses, nbuses, c->foreign[i].bus,
+				    c->foreign[i].range);
+		if (ret)
+			return ret;
 	}
 
 	/* Round out to the bridge granularity. */
@@ -621,29 +659,8 @@ static inline int shim_pack(const struct shim_bus_req *buses, int nbuses,
 		out->wins[i].range.end = shim_align_up(out->wins[i].range.end + 1,
 						       SHIM_WIN_GRAN) - 1;
 	}
-
-	/* The top window also has to reach over what it cannot move. */
-	for (i = 0; i < c->nforeign; i++) {
-		if (!c->foreign[i].must_cover)
-			continue;
-		r = out->wins[0].range;
-		if (!out->wins[0].used) {
-			r = c->foreign[i].range;
-		} else {
-			if (c->foreign[i].range.start < r.start)
-				r.start = c->foreign[i].range.start;
-			if (c->foreign[i].range.end > r.end)
-				r.end = c->foreign[i].range.end;
-		}
-		out->wins[0].range = r;
-		out->wins[0].used = 1;
-	}
 	if (!out->wins[0].used)
 		return SHIM_EINVAL;
-	out->wins[0].range.start = shim_align_down(out->wins[0].range.start,
-						   SHIM_WIN_GRAN);
-	out->wins[0].range.end = shim_align_up(out->wins[0].range.end + 1,
-					       SHIM_WIN_GRAN) - 1;
 
 	out->start = out->wins[0].range.start;
 	out->end = out->wins[0].range.end;
@@ -659,6 +676,113 @@ static inline int shim_pack(const struct shim_bus_req *buses, int nbuses,
 	if (ret)
 		return ret;
 	return SHIM_OK;
+}
+
+/* The k-th range that gets in the way, from either list. */
+static inline const struct shim_range *shim_hole(const struct shim_constraints *c,
+						 int k)
+{
+	if (k < c->nforeign)
+		return &c->foreign[k].range;
+	return &c->outside[k - c->nforeign];
+}
+
+/* Is @at inside a reserved range? If so, @past gets the first address above it. */
+static inline int shim_hole_covers(const struct shim_constraints *c, int n,
+				   shim_u64 at, shim_u64 *past)
+{
+	int i;
+
+	for (i = 0; i < n; i++) {
+		const struct shim_range *h = shim_hole(c, i);
+
+		if (h->start <= at && h->end >= at) {
+			if (h->end == ~0ULL)
+				*past = 0;
+			else
+				*past = shim_align_up(h->end + 1, SHIM_WIN_GRAN);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* End of the free run starting at @from: just before the first reserved range
+ * above it, or @limit if none reaches into the space.
+ */
+static inline shim_u64 shim_hole_stop(const struct shim_constraints *c, int n,
+				       shim_u64 from, shim_u64 limit)
+{
+	int i;
+
+	for (i = 0; i < n; i++) {
+		const struct shim_range *h = shim_hole(c, i);
+
+		if (h->start > from && h->start <= limit && h->start - 1 < limit)
+			limit = h->start - 1;
+	}
+	return limit;
+}
+
+/* The widest stretch of [base, limit] that no reserved range is in the way of.
+ * A foreign range that an ancestor window may hold still counts as in the way:
+ * a BAR can never go there, and this is only ever used to explain a failed
+ * pack, where knowing what is truly forbidden is what matters.
+ * Returns 0 when nothing is free.
+ */
+static inline shim_u64 shim_largest_gap(const struct shim_constraints *c,
+					shim_u64 base, shim_u64 limit,
+					struct shim_range *gap)
+{
+	int n, i, guard;
+	shim_u64 best = 0;
+
+	if (!c || !gap || limit < base)
+		return 0;
+	n = c->nforeign + c->noutside;
+	if (n > 2 * SHIM_MAX_RANGES)
+		return 0;
+	gap->start = 0;
+	gap->end = 0;
+
+	/* a free block always begins at the bottom of the aperture or just
+	 * above one of the reserved ranges, so those are the only candidates
+	 */
+	for (i = -1; i < n; i++) {
+		shim_u64 from, to;
+
+		if (i < 0) {
+			from = base;
+		} else {
+			const struct shim_range *h = shim_hole(c, i);
+
+			if (h->end < base || h->end == ~0ULL)
+				continue;
+			from = shim_align_up(h->end + 1, SHIM_WIN_GRAN);
+			if (from < base)
+				from = base;
+		}
+		if (from > limit)
+			continue;
+
+		for (guard = 0; guard <= n; guard++) {
+			if (!shim_hole_covers(c, n, from, &to))
+				break;
+			from = to;
+			if (!from || from > limit)
+				break;
+		}
+		if (!from || from > limit)
+			continue;
+
+		to = shim_hole_stop(c, n, from, limit);
+		if (from <= to && to - from + 1 > best) {
+			best = to - from + 1;
+			gap->start = from;
+			gap->end = to;
+		}
+	}
+	return best;
 }
 
 /* Index of bar1_size in the supported-size ladder, -1 if not on it. */
@@ -697,9 +821,15 @@ static inline int shim_shrink_largest(struct shim_dev_req *devs, int ndevs)
 
 /*
  * Pack as much BAR1 as the aperture allows. The candidate space is split on the
- * `outside` ranges; the first block that fits wins, because it is the lowest
- * range the firmware left free. When a block cannot hold the request, the
- * largest device is shrunk to its next supported size and retried.
+ * ranges the top window may never cover: the `outside` ones, and the `foreign`
+ * ones that belong to a subtree none of our windows decodes - another root
+ * port's aperture, typically. Without that split every BAR would be placed in
+ * one pass through the aperture, straddling such a range and failing validation
+ * even though the space either side of it is free.
+ *
+ * The first block that fits wins, because it is the lowest range the firmware
+ * left free. When a block cannot hold the request, the largest device is
+ * shrunk to its next supported size and retried.
  *
  * May lower devs[].bar1_size, and does on success: pass a scratch copy if you
  * need the original request afterwards.
@@ -710,11 +840,11 @@ static inline int shim_pack_fit(const struct shim_bus_req *buses, int nbuses,
 				shim_u64 base, shim_u64 limit, int allow_shrink,
 				struct shim_plan *out, int *shrinks)
 {
-	struct shim_range outside[SHIM_MAX_RANGES];
+	struct shim_range holes[SHIM_MAX_RANGES];
 	struct shim_range blocks[SHIM_MAX_RANGES + 1];
 	shim_u64 want[SHIM_MAX_DEVS];
 	shim_u64 cur;
-	int i, b, s, nblocks = 0, tries, ret, tail;
+	int i, b, s, nholes = 0, nblocks = 0, tries, ret, tail;
 
 	if (!shim_valid_tree(buses, nbuses) ||
 	    !shim_valid_devs(devs, ndevs, nbuses) ||
@@ -727,34 +857,44 @@ static inline int shim_pack_fit(const struct shim_bus_req *buses, int nbuses,
 		want[i] = devs[i].bar1_size;
 	}
 
-	for (i = 0; i < c->noutside; i++)
-		outside[i] = c->outside[i];
-	for (i = 1; i < c->noutside; i++) {	/* insertion sort by start */
-		struct shim_range key = outside[i];
+	for (i = 0; i < c->noutside && nholes < SHIM_MAX_RANGES; i++)
+		holes[nholes++] = c->outside[i];
+	/* A range no window of ours may hold: the BARs cannot sit on it and no
+	 * window may reach over it, so it splits the space we can use. The
+	 * others only push the BARs along, which shim_pack() handles; running
+	 * out of room here loses a candidate block, never an invalid address.
+	 */
+	for (i = 0; i < c->nforeign && nholes < SHIM_MAX_RANGES; i++) {
+		if (c->foreign[i].bus >= 0)
+			continue;
+		holes[nholes++] = c->foreign[i].range;
+	}
+	for (i = 1; i < nholes; i++) {	/* insertion sort by start */
+		struct shim_range key = holes[i];
 
-		for (s = i - 1; s >= 0 && outside[s].start > key.start; s--)
-			outside[s + 1] = outside[s];
-		outside[s + 1] = key;
+		for (s = i - 1; s >= 0 && holes[s].start > key.start; s--)
+			holes[s + 1] = holes[s];
+		holes[s + 1] = key;
 	}
 
 	cur = base;
 	tail = 1;
-	for (i = 0; i < c->noutside && cur <= limit; i++) {
-		if (outside[i].end < cur || outside[i].start > limit)
+	for (i = 0; i < nholes && cur <= limit; i++) {
+		if (holes[i].end < cur || holes[i].start > limit)
 			continue;
-		if (outside[i].start > cur) {
+		if (holes[i].start > cur) {
 			if (nblocks >= SHIM_MAX_RANGES + 1)
 				return SHIM_EINVAL;
 			blocks[nblocks].start = cur;
-			blocks[nblocks].end = outside[i].start - 1;
+			blocks[nblocks].end = holes[i].start - 1;
 			nblocks++;
 		}
-		if (outside[i].end >= limit) {
+		if (holes[i].end >= limit) {
 			tail = 0;	/* the rest of the space is not ours */
 			break;
 		}
-		cur = outside[i].end + 1;
-		if (cur <= outside[i].end)	/* wrapped */
+		cur = holes[i].end + 1;
+		if (cur <= holes[i].end)	/* wrapped */
 			return SHIM_ENOSPC;
 	}
 	if (tail && cur <= limit) {
