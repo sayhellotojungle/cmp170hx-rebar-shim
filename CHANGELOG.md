@@ -12,17 +12,38 @@ since 2026-11-04, then rewrites what it does with the addresses.
   of the tested machine are gone from the logic; bus `01`/`02`/`03`/`04`/`07`/
   `08` were previously hard-coded, and the device IDs were fixed at three.
   Targets under two host bridges are refused rather than half handled.
-- `mode=5` now *packs* rather than stacking. BAR3 goes below its BAR1, into the
-  alignment gap BAR1 leaves anyway, so a pair costs one alignment step instead
-  of two: 384 GiB + 32 MiB of window on the mixed tree, where end-to-end
-  placement needs 640 GiB - more than that box's root prefetchable window has.
-  When the aperture still disagrees, BAR1 walks down the sizes the card itself
-  advertises, largest card first.
+- `mode=5` now *packs* rather than stacking. BAR3 goes into the alignment gap its
+  own BAR1 leaves anyway (below it when the gap fits, otherwise immediately
+  above), so a BAR3 never sits between two BAR1s and a pair costs one alignment
+  step instead of two: 384 GiB + 32 MiB of window on the mixed tree, where
+  end-to-end placement needs 640 GiB - more than that box's root prefetchable
+  window has.
 - Layout arithmetic moved to [`shim_plan.h`](shim_plan.h): no kernel headers,
   no `pci_dev`, no I/O, positive error codes. It is checked off hardware by
   [`tests/test_plan.c`](../tests/test_plan.c) (`make test`), including both
   validated trees, the fragmented production aperture, and the cases that must
   return no plan.
+- Sizing is per card, not per model: `bar1_gib=0` / `peer_bar1_gib=0` (the new
+  defaults) take the largest BAR1 **that card** advertises in its ReBAR
+  capability, so an A100 beside a CMP beside a card this source has never heard
+  of needs no size in the configuration. A named size still overrides.
+- Degradation follows capability: when the aperture cannot hold what every card
+  asked for, the packer steps the **smallest** advertised BAR1 down first, one
+  supported size at a time, and the biggest card is the last to lose anything.
+  Every candidate block is tried at each step, so a plan that kept the full
+  sizes in a higher block beats a degraded plan that fit lower down.
+- Each card has a floor. A CMP's is its own ask - a CMP with half a BAR1 is a
+  card whose driver cannot initialise - so the packer routes around it instead
+  of making it useless; peers, whose big BAR1 only buys P2P, are floored at what
+  the card itself supports. `bar1_min_gib` / `peer_bar1_min_gib` move them, and
+  `check_plan()` refuses a plan that broke a floor. `shim_pack_fit()` no longer
+  stops after `SHIM_MAX_TRIES` per-block attempts: the step budget
+  (`SHIM_MAX_STEPS`) now covers the whole descent.
+- `bus_direct_align()` derives a bridge's alignment from the BAR1 sizes of the
+  endpoints behind it instead of asking for 64 GiB whatever the card is. On the
+  3x-CMP box that is the same 64 GiB as before; a 128 GiB card now gets the
+  128 GiB-aligned window it needs on the `mode=1` path too, which is what had
+  forced that box onto `mode=5`.
 - What the firmware left behind becomes constraints: another owner's range
   routes the BARs around it, a switch port we do not reprogram keeps its window
   covered by the window at *its own* bus (folding it into the top window alone

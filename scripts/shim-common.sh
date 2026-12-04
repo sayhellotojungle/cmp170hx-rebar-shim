@@ -136,8 +136,10 @@ shim_kind() {
         printf 'peer'
         return
     fi
-    if [ "$SHIM_PEER_CLASS" = "1" ] && [ "$SHIM_WANT_PEER" -gt 0 ] \
-       && [ "${size1:-0}" -ge $((1 << 30)) ]; then
+    # The module matches a class peer by class and BAR1 size alone, so this
+    # must not ask whether a size was named: `peer_bar1_gib=0`, which means
+    # "whatever the card advertises", is the default.
+    if [ "$SHIM_PEER_CLASS" = "1" ] && [ "${size1:-0}" -ge $((1 << 30)) ]; then
         case "$cls" in
             0x0302*) printf 'peer' ;;
         esac

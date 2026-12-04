@@ -292,6 +292,35 @@ CHECK 0 "$?" "probe boot" "says there is no plan to compare with"
 grep -q 'only reported a plan' "$T/out" || grep -q 'looks only' "$T/out"
 CHECK 0 "$?" "probe boot" "explains that mode 0 changes nothing"
 
+# 11. the new default: nobody named a size, every card asked for its own maximum
+T="$TROOT/autosize"; mkdir -p "$T"; mkgood "$T"
+echo 0 > "$T/params/bar1_gib"
+echo 0 > "$T/params/peer_bar1_gib"
+got="$(run_verify "$T")"
+CHECK 0 "$got" "auto sizes" "verify.sh exit status" || show_on_failure 0 "$got" autosize "$T"
+grep -q '3 target BAR pair(s) checked, 3 against the logged plan' "$T/out"
+CHECK 0 "$?" "auto sizes" "takes the expectation from the plan, not a parameter"
+grep -q 'BAR1 is 0 GiB' "$T/out"
+CHECK 1 "$?" "auto sizes" "does not compare against a size nobody asked for"
+grep -q 'BAR1 0x2000000000-0x3fffffffff=128 GiB' "$T/out"
+CHECK 0 "$?" "auto sizes" "reports the 128 GiB the A100 advertised for itself"
+
+# 12. auto sizes and no plan: there is genuinely nothing to compare, and the
+#     report has to say so instead of looking like everything was checked
+T="$TROOT/autosize-probe"; mkdir -p "$T"; mkgood "$T"
+echo 0 > "$T/params/bar1_gib"
+echo 0 > "$T/params/peer_bar1_gib"
+echo 0 > "$T/params/mode"
+echo N > "$T/params/commit"
+cat > "$T/dmesg" <<'EOF'
+cmp_rebar_shim: probe mode, read_mmio=1
+cmp_rebar_shim: 3 target(s), 9 bridge window(s), host bridge window 0xe20000000-0x7fffffffff, usable 0xe20000000-0x7fffffffff
+EOF
+got="$(run_verify "$T")"
+CHECK 0 "$got" "auto sizes, probe boot" "verify.sh exit status" || show_on_failure 0 "$got" autosize-probe "$T"
+grep -q 'nothing here could compare it' "$T/out"
+CHECK 0 "$?" "auto sizes, probe boot" "says the size came from the cards themselves"
+
 echo
 echo "check_boot_logs.sh runs read-only"
 T="$TROOT/logs"; mkdir -p "$T"; mkgood "$T"

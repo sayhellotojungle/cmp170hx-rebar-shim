@@ -42,27 +42,75 @@ the core place them.
 ## The alignment bill
 
 A 64-bit prefetchable BAR must start at an address aligned to its own size, and a
-bridge window must contain everything behind it. Putting BAR3 end to end behind
-BAR1 therefore costs **two** alignment steps per card:
+bridge window has to contain everything behind it. Two rules follow from that, and
+the whole saving of this project comes from applying them in the right order:
+
+1. **The BAR1s go back to back.** Because a BAR1 is placed on a boundary of its
+   own size, the space between one BAR1's end and the next boundary is the *only*
+   free space the aperture has, and the next BAR1 has to wait for that boundary
+   anyway. Nothing else may stand in that queue.
+2. **A BAR3 never stands in it.** A card's 32 MiB BAR3 goes into the alignment gap
+   that its *own* BAR1 leaves empty - below the BAR1 when the gap can hold it,
+   otherwise immediately above - so the pair costs one alignment step instead of
+   two, and the following card's BAR1 still lands on the next boundary.
+
+Firmware, and the stock allocator, do the opposite: BAR3 lands behind BAR1 and the
+next card's BAR1 has to step over it, which pays a full alignment step for 32 MiB.
+The same three cards from the validated mixed box, both ways:
 
 ```text
-BAR1 128 GiB, BAR3 32 MiB, end to end   ->  the next BAR1 has to start on the next
-                                             128 GiB boundary: 256 GiB of window
-                                             for 128 GiB + 32 MiB of BAR
+end to end (what the kernel's ordering costs)          window: 640 GiB
+
+  0x2000000000  [BAR1 A100#1   128 GiB  ][BAR3]  . . .
+  0x6000000000  [BAR1 A100#2   128 GiB  ][BAR3]  . . .
+  0xc000000000  [BAR1 CMP       64 GiB  ][BAR3]  .
+                each gap below a BAR1 is paid for by the BAR above it
+
+packed (what mode 5 writes)                     window: 384 GiB + 32 MiB
+
+  0x1ffe000000  [BAR3]              <- the gap BAR1#1's 128 GiB alignment leaves
+  0x2000000000  [BAR1 A100#1  128 GiB]
+  0x4000000000  [BAR1 A100#2  128 GiB][BAR3]        <- in its own slot, above BAR1
+  0x6ffe000000  [BAR3]              <- the gap BAR1#3's 64 GiB alignment leaves
+  0x7000000000  [BAR1 CMP      64 GiB]
 ```
 
-Servers can afford that; a consumer host bridge frequently cannot, and the resize
-fails with the aperture two alignment steps short. The packer instead puts BAR3
-*below* its BAR1, into the gap that BAR1's own alignment leaves empty anyway, so
-the pair costs one step. It places the largest BAR1 first (best-fit-decreasing,
-which is the right order for alignment-constrained placement), and if the aperture
-still disagrees it walks a card's BAR1 down the sizes that card's ReBAR capability
-advertises - largest card first - rather than giving up.
+| Cards | End to end | Packed | The BARs really are |
+|---|---:|---:|---:|
+| 3x CMP, 64 GiB BAR1 | 384 GiB | 256 GiB + 32 MiB | 192 GiB + 96 MiB |
+| 2x A100 + 1x CMP, 128/128/64 GiB | 640 GiB | 384 GiB + 32 MiB | 320 GiB + 96 MiB |
 
-| Cards | End to end | Packed |
-|---|---:|---:|
-| 3x CMP, 64 GiB BAR1 | 384 GiB | 256 GiB + 32 MiB |
-| 2x A100 + 1x CMP, 128/128/64 GiB | 640 GiB | 384 GiB + 32 MiB |
+Servers have aperture to spare for the first row of each pair; a consumer host
+bridge often has neither the space nor the alignment, and the resize fails with the
+aperture two alignment steps short. `mode=0` prints both numbers on any machine, so
+you can see the bill before buying it.
+
+## Who gets how much
+
+Nothing in the module knows that a CMP "is" 64 GiB or an A100 "is" 128 GiB:
+
+- **Every card asks for its own maximum.** `bar1_gib=0` and `peer_bar1_gib=0` (the
+  defaults) mean "the largest BAR1 size *this* card advertises in its ReBAR
+  capability", read per device at load time, so a tree of different models needs no
+  size per model. A number named on the command line overrides, per class.
+- **When the aperture disagrees, the weakest BAR gives way first.** The packer
+  starts with every card at the size it asked for; on `ENOSPC` it steps down *one*
+  card - the one with the smallest advertised BAR1 (ties settled by the later
+  enumeration slot) - by one supported size, and retries. The biggest card is
+  therefore the last to lose anything, which is the shape of a box where the A100
+  earning its 128 GiB matters more than a peer keeping all of its 32.
+- **A card can be pinned.** A CMP's BAR1 is the window onto its framebuffer: half
+  of it is a card whose driver cannot initialise, so a CMP's floor is its own ask
+  and the packer routes *around* it rather than making it useless. Peers, whose big
+  BAR1 only buys P2P bandwidth, have no floor beyond the card's own minimum.
+  `bar1_min_gib` / `peer_bar1_min_gib` move either.
+- **Every candidate block is tried at every step.** A plan that keeps the full sizes
+  in a higher block beats a degraded plan that fits lower down; "gave up the least"
+  is the ordering, and the lowest address only breaks the tie.
+- `fit_auto=0` disables the descent entirely: the module reports that the request
+  does not fit instead of quietly resizing a card.
+- Whatever comes back is re-checked before a register is touched, including that no
+  card landed below its floor (`check_plan()`).
 
 ## The packer (`shim_plan.h`)
 
@@ -81,16 +129,27 @@ ladder it supports), and constraints:
 | `foreign{..., must_cover}` | in addition, the window at `bus` and everything above it must keep reaching over it - how a bridge subtree we do not reprogram survives |
 | `outside{range}` | no window may touch this; it also splits the candidate space |
 
-`shim_pack()` makes one first-fit attempt inside a block: BAR3 below BAR1 where the
-gap fits it, the cursor stepping past whatever is in the way, each placed pair
-folded into its leaf window and every ancestor. `shim_pack_fit()` wraps that: it
-splits the aperture into blocks on the ranges no window may cover, tries the blocks
-lowest-first, and shrinks along the way. `shim_plan_validate()` re-checks the answer
-from scratch - alignment, containment, granularity, no BAR on a foreign range, no
-two unrelated windows overlapping - and the module refuses to write hardware unless
-it passes. The error codes are positive on purpose, so that they mean the same thing
-in userspace and in the kernel: `SHIM_EINVAL` is an inconsistent request or plan
-(our bug), `SHIM_ENOSPC` is a well formed request with no room.
+`shim_pack()` makes one first-fit attempt inside a block: the BAR1s in order of
+size, largest first, each on its own alignment boundary; BAR3 below its BAR1 where
+the alignment gap fits it and otherwise immediately above, so a BAR3 is never
+between two BAR1s; the cursor stepping past whatever is in the way; each placed
+pair folded into its leaf window and every ancestor.
+
+`shim_pack_fit()` wraps that with the two searches. Outside, the aperture is split
+into blocks on the ranges no window may cover; inside, the size vector walks down
+the ladders in order of preference (`shim_shrink_next()`: the smallest advertised
+BAR1 first, never past `shim_floor_index()`, the card's floor). At each step *every*
+block is tried, lowest first, so the first plan that comes back is the one that gave
+up the least, and the lowest address only breaks a tie. A block whose usable span is
+smaller than the BARs total is skipped without packing it at all.
+
+`shim_plan_validate()` re-checks the answer from scratch - alignment, containment,
+granularity, no BAR on a foreign range, no two unrelated windows overlapping - and
+the module refuses to write hardware unless it passes; `check_plan()` in the module
+additionally refuses a card below its floor. The error codes are positive on
+purpose, so that they mean the same thing in userspace and in the kernel:
+`SHIM_EINVAL` is an inconsistent request or plan (our bug), `SHIM_ENOSPC` is a well
+formed request with no room.
 
 What the module feeds it is where the bugs hide, and three rules came out of the
 production probe log rather than out of the hardware:
@@ -162,7 +221,12 @@ size with `bus_pref_size()`, checks that the **exact fixed range** starting at
 `CMP_TOP_START` (64 GiB) is free under the root window, resizes the BARs through
 ReBAR, sets each bridge's size with `set_sizes_walk()`, inserts the top window and
 calls `pci_bus_assign_resources()` / `pci_assign_unassigned_bridge_resources()`,
-then programs the bridge registers. The A100 branch additionally re-lays the 32-bit
+then programs the bridge registers. A bus whose children are endpoints is sized for
+the alignment those endpoints need, which `bus_direct_align()` now derives from each
+card's own BAR1 size: on the validated 3x-CMP box that is the same 64 GiB it always
+used, and on a box with a 128 GiB card it is 128 GiB rather than the 64 GiB an
+earlier version asked for regardless of the card (which is why that box could only
+be laid out by `mode=5` at all). The A100 branch additionally re-lays the 32-bit
 (non-prefetchable) window, because the firmware's 35 MiB window is already full of
 CMP/NVMe/NIC BARs and two 16 MiB BAR0s do not fit - see `CMP_MEM_TOP_START` and
 `dump_mem_plan()`.
@@ -198,10 +262,13 @@ capability layout differs.
 | Function | Purpose |
 |---|---|
 | `is_cmp` / `is_peer` / `is_target` | match `cmp_devices` / `peer_devices` / `peer_class` |
+| `card_max_bar1` / `bar1_want` / `bar1_floor` | a card's own advertised maximum, the size to ask it for, how far it may be shrunk |
 | `target_ladder` | a card's ReBAR sizes, requested size first |
 | `collect_tree` | walk targets to the host bridge, record the chain, log the tree |
 | `plan_bridges` / `add_avoid` | turn the live resource tree into constraints |
-| `shim_pack_fit` / `shim_plan_validate` | the layout, and its independent re-check |
+| `shim_pack_fit` / `shim_pack` | the layout: size vector outer, blocks inner |
+| `shim_shrink_next` / `shim_floor_index` | who gives way next, and how far a card may go |
+| `shim_plan_validate` | the independent re-check of the answer |
 | `print_plan` / `naive_span` / `asked_bytes` | log the plan next to what end to end cost |
 | `check_plan` | re-derive the plan against the live tree, before any write |
 | `refuse_bound` | a target whose driver is bound stays untouched (`force=1`) |
@@ -219,8 +286,11 @@ capability layout differs.
 
 `make test` builds [`tests/test_plan.c`](../tests/test_plan.c) with the host
 compiler and runs the packer against both validated trees, a fragmented aperture, a
-shared bus, two GPUs behind one port, an unmoved sibling port, and the cases that
-must *not* produce a plan. [`tests/test_scripts.sh`](../tests/test_scripts.sh)
+shared bus, two GPUs behind one port, an unmoved sibling port, the descent when the
+aperture is too small (who gives way, in what order, and where a floor stops it), the
+choice between a low block that needs a degraded plan and a high block that does not,
+and the cases that must *not* produce a plan.
+[`tests/test_scripts.sh`](../tests/test_scripts.sh)
 builds a whole machine out of directories (fake sysfs, fake dmesg, fake module
 parameters) and checks `verify.sh` against it, including that each failure mode
 fails with the message that names it. The environment overrides in

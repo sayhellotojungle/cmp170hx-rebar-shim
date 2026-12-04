@@ -118,6 +118,9 @@ else
     echo "$checked target BAR pair(s) checked, $planned against the logged plan"
     if [ "$planned" -eq 0 ]; then
         echo "  (no plan lines in dmesg: a probe boot, a dry-run, or mode 1)"
+        if [ "$SHIM_WANT_CMP" -eq 0 ]; then
+            echo "  note bar1_gib=0, so the size came from each card itself: nothing here could compare it"
+        fi
     fi
 fi
 echo

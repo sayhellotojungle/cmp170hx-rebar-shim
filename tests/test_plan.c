@@ -500,6 +500,201 @@ static void test_two_on_one_port(void)
 }
 
 /* Cases with no answer must be reported, not packed into something invalid. */
+/*
+ * "Fill from the top": when the aperture disagrees, the card that can be
+ * biggest is the one worth keeping big. Same topology as test_auto_shrink but
+ * four different capabilities, so the descent has somewhere to go.
+ */
+static void test_priority_order(void)
+{
+	struct shim_bus_req buses[] = { { 1, -1 }, { 2, 0 }, { 3, 0 }, { 4, 0 },
+					{ 5, 0 } };
+	struct shim_dev_req devs[4];
+	struct shim_constraints c;
+	struct shim_plan p;
+	shim_u64 big[] = { 128 * GiB, 64 * GiB, 32 * GiB };
+	shim_u64 mid[] = { 64 * GiB, 32 * GiB, 16 * GiB };
+	shim_u64 sml[] = { 32 * GiB, 16 * GiB, 8 * GiB };
+	int nbuses = ARRAY_SIZE(buses);
+	int shrinks = -1, ret;
+
+	printf("priority: the weakest BAR gives way, the strongest is kept\n");
+
+	req(&devs[0], 0x1000, 1, big[0], 32 * MiB, big, 3);
+	req(&devs[1], 0x1001, 2, big[0], 32 * MiB, big, 3);
+	req(&devs[2], 0x1002, 3, mid[0], 32 * MiB, mid, 3);
+	req(&devs[3], 0x1003, 4, sml[0], 32 * MiB, sml, 3);
+
+	memset(&c, 0, sizeof(c));
+	ret = shim_pack_fit(buses, nbuses, devs, 4, &c, 0, 448 * GiB, 1, &p,
+			    &shrinks);
+	expect_valid("priority", ret, buses, nbuses, devs, 4, &c, &p, 1);
+	if (ret != SHIM_OK)
+		return;
+	dump_plan("priority", &p);
+
+	CHECK(shrinks > 0, "expected the aperture to force a shrink, got %d",
+	      shrinks);
+	/* The two cards that can reach 128 GiB keep it: nothing smaller than
+	 * them was available to sacrifice.
+	 */
+	CHECK(devs[0].bar1_size == 128 * GiB,
+	      "largest card got %#llx, should keep 128 GiB", devs[0].bar1_size);
+	CHECK(devs[1].bar1_size == 128 * GiB,
+	      "second largest got %#llx, should keep 128 GiB", devs[1].bar1_size);
+	/* The card with the weakest capability pays, and it pays to its bottom. */
+	CHECK(devs[3].bar1_size == 8 * GiB,
+	      "weakest card got %#llx, expected its ladder bottom 8 GiB",
+	      devs[3].bar1_size);
+	/* Capabilities ordered, sizes ordered with them. */
+	CHECK(devs[2].bar1_size <= devs[1].bar1_size &&
+	      devs[3].bar1_size <= devs[2].bar1_size,
+	      "a weaker card ended up bigger: %#llx %#llx %#llx %#llx",
+	      devs[0].bar1_size, devs[1].bar1_size, devs[2].bar1_size,
+	      devs[3].bar1_size);
+}
+
+/* Two cards that can only both reach 128 GiB in the high block: the old
+ * first-block-that-fits search degraded them to fit the low one.
+ */
+static void test_best_across_blocks(void)
+{
+	struct shim_bus_req buses[] = { { 1, -1 }, { 2, 0 }, { 3, 0 } };
+	struct shim_dev_req devs[2];
+	struct shim_constraints c;
+	struct shim_plan p;
+	shim_u64 sizes[] = { 128 * GiB, 64 * GiB, 32 * GiB };
+	int nbuses = ARRAY_SIZE(buses);
+	int shrinks = -1, ret;
+
+	printf("blocks: the block that keeps the full sizes wins, not the low one\n");
+
+	req(&devs[0], 0x1200, 1, sizes[0], 32 * MiB, sizes, 3);
+	req(&devs[1], 0x1201, 2, sizes[0], 32 * MiB, sizes, 3);
+
+	memset(&c, 0, sizeof(c));
+	/* 0..192G can only ever hold a degraded pair; 256G..768G holds both
+	 * cards at the size they asked for.
+	 */
+	c.outside[0].start = 192 * GiB;
+	c.outside[0].end = 256 * GiB - 1;
+	c.noutside = 1;
+
+	ret = shim_pack_fit(buses, nbuses, devs, 2, &c, 0, 768 * GiB, 1, &p,
+			    &shrinks);
+	expect_valid("blocks", ret, buses, nbuses, devs, 2, &c, &p, 0);
+	if (ret != SHIM_OK)
+		return;
+	dump_plan("blocks", &p);
+
+	CHECK(shrinks == 0, "full sizes were possible, yet %d shrink(s) happened",
+	      shrinks);
+	CHECK(devs[0].bar1_size == 128 * GiB && devs[1].bar1_size == 128 * GiB,
+	      "BARs came back at %#llx/%#llx", devs[0].bar1_size,
+	      devs[1].bar1_size);
+	CHECK(p.block == 1, "expected the high block, got %d", p.block);
+	CHECK(p.start >= 256 * GiB, "plan starts at %#llx, below the reserved hole",
+	      p.start);
+}
+
+/* A card that cannot work below its own largest size sits on a floor: the
+ * other cards shrink around it, and when even that is impossible the answer is
+ * no plan at all rather than a layout its driver cannot initialise.
+ */
+static void test_floor_pins(void)
+{
+	struct shim_bus_req buses[] = { { 1, -1 }, { 2, 0 }, { 3, 0 } };
+	struct shim_dev_req devs[2];
+	struct shim_constraints c;
+	struct shim_plan p;
+	shim_u64 peer_sizes[] = { 128 * GiB, 64 * GiB, 32 * GiB, 16 * GiB };
+	shim_u64 cmp_sizes[] = { 64 * GiB, 32 * GiB, 16 * GiB, 8 * GiB };
+	int nbuses = ARRAY_SIZE(buses);
+	int shrinks, ret;
+
+	printf("floor: a pinned card makes the other one give way\n");
+
+	/* The A100 may shrink; the CMP 170HX may not: 64 GiB is its whole
+	 * framebuffer, and half of it is a card that fails to initialise.
+	 */
+	req(&devs[0], 0x1100, 1, peer_sizes[0], 32 * MiB, peer_sizes, 4);
+	req(&devs[1], 0x1101, 2, cmp_sizes[0], 32 * MiB, cmp_sizes, 4);
+	devs[1].bar1_min = cmp_sizes[0];
+
+	memset(&c, 0, sizeof(c));
+	shrinks = -1;
+	ret = shim_pack_fit(buses, nbuses, devs, 2, &c, 0, 200 * GiB, 1, &p,
+			    &shrinks);
+	expect_valid("floor", ret, buses, nbuses, devs, 2, &c, &p, 1);
+	if (ret != SHIM_OK)
+		return;
+	dump_plan("floor", &p);
+
+	CHECK(shrinks > 0, "expected the peer to be shrunk, got %d steps", shrinks);
+	CHECK(devs[1].bar1_size == 64 * GiB,
+	      "the pinned card was shrunk to %#llx", devs[1].bar1_size);
+	CHECK(devs[0].bar1_size < 128 * GiB,
+	      "the unpinned card kept %#llx while the pinned one was held",
+	      devs[0].bar1_size);
+
+	/* Both on a floor the aperture cannot satisfy: no plan, and the request
+	 * comes back as it was given, so the caller can log the real sizes.
+	 */
+	devs[0].bar1_size = peer_sizes[0];
+	devs[1].bar1_size = cmp_sizes[0];
+	devs[0].bar1_min = peer_sizes[0];
+	shrinks = -1;
+	ret = shim_pack_fit(buses, nbuses, devs, 2, &c, 0, 200 * GiB, 1, &p,
+			    &shrinks);
+	CHECK(ret == SHIM_ENOSPC, "two pinned cards should not fit, got %d", ret);
+	CHECK(shrinks == 0, "a failed fit reported %d shrinks", shrinks);
+	CHECK(devs[0].bar1_size == peer_sizes[0] &&
+	      devs[1].bar1_size == cmp_sizes[0],
+	      "failed fit left %#llx/%#llx instead of restoring the request",
+	      devs[0].bar1_size, devs[1].bar1_size);
+}
+
+/* The floor helper: never below BAR3, never below what was asked for. */
+static void test_floor_index(void)
+{
+	struct shim_dev_req d;
+	shim_u64 sizes[] = { 64 * GiB, 32 * GiB, 16 * GiB, 8 * MiB };
+
+	printf("floor index: what a card may be shrunk down to\n");
+
+	req(&d, 1, 0, sizes[0], 32 * MiB, sizes, 4);
+	/* With no floor asked for, BAR3 is the limit: the ladder ends at 8 MiB,
+	 * which is smaller than the BAR3 that has to fit next to it.
+	 */
+	CHECK(shim_floor_index(&d) == 2,
+	      "BAR3 = 32 MiB should stop the descent at 16 GiB, got %d",
+	      shim_floor_index(&d));
+
+	d.bar1_min = sizes[0];	/* pinned to the top */
+	CHECK(shim_floor_index(&d) == 0, "a pinned card should have no room, got %d",
+	      shim_floor_index(&d));
+
+	d.bar1_min = 0;
+	d.bar3_size = 16 * GiB;	/* a BAR1 smaller than its BAR3 is not a shape */
+	CHECK(shim_floor_index(&d) == 2, "BAR3 = 16 GiB should be the floor, got %d",
+	      shim_floor_index(&d));
+
+	/* A floor above the request is a contradiction, not a tight fit. */
+	d.bar3_size = 32 * MiB;
+	d.bar1_size = sizes[1];
+	d.bar1_min = sizes[0];
+	{
+		struct shim_bus_req buses[] = { { 1, -1 } };
+		struct shim_constraints c;
+		struct shim_plan p;
+
+		memset(&c, 0, sizeof(c));
+		CHECK(shim_pack_fit(buses, 1, &d, 1, &c, 0, 64 * GiB, 1, &p,
+				    NULL) == SHIM_EINVAL,
+		      "a floor above the request must be rejected");
+	}
+}
+
 static void test_impossible(void)
 {
 	struct shim_bus_req buses[] = { { 1, -1 }, { 2, 0 }, { 3, 1 } };
@@ -806,6 +1001,10 @@ int main(void)
 	test_three_cmp();
 	test_auto_shrink();
 	test_no_shrink_fails();
+	test_priority_order();
+	test_best_across_blocks();
+	test_floor_pins();
+	test_floor_index();
 	test_fragmented_aperture();
 	test_shared_bus();
 	test_sibling_window();

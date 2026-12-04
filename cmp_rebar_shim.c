@@ -70,6 +70,11 @@
 #define CMP_CYA_UNLOCK_KEY	0x30
 #define CMP_BAR1_UNLOCK_KEY	0x8000000a
 #define REBAR_ENTRY_STRIDE	8
+/* The BAR1 a CMP 170HX has to end up with to map its 64 GB framebuffer: the
+ * size it needs, not a guess, and the fallback when a card gives us no ReBAR
+ * advertisement to read it from.
+ */
+#define CMP_FB_BAR1		(64ULL << 30)
 
 static int mode = 0;
 module_param(mode, int, 0444);
@@ -99,14 +104,32 @@ static bool peer_class;
 module_param(peer_class, bool, 0444);
 MODULE_PARM_DESC(peer_class, "also treat any NVIDIA 3D controller with a >=1 GiB prefetchable BAR1 as a peer");
 
-/* Sizes we ask for. The packer walks them down if the aperture disagrees. */
-static ullong bar1_gib = 64;
+/*
+ * Sizes we ask for. 0 means "as big as the card itself advertises", so a tree
+ * of different models gets a size per card instead of one size per class; the
+ * packer walks whatever it gets down if the aperture disagrees.
+ */
+static ullong bar1_gib;
 module_param(bar1_gib, ullong, 0444);
-MODULE_PARM_DESC(bar1_gib, "BAR1 size wanted for each CMP, in GiB (default 64)");
+MODULE_PARM_DESC(bar1_gib, "BAR1 size wanted for each CMP, in GiB; 0 = the largest size that CMP advertises (default)");
 
-static ullong peer_bar1_gib = 128;
+static ullong peer_bar1_gib;
 module_param(peer_bar1_gib, ullong, 0444);
-MODULE_PARM_DESC(peer_bar1_gib, "BAR1 size wanted for each large-BAR peer, in GiB (default 128)");
+MODULE_PARM_DESC(peer_bar1_gib, "BAR1 size wanted for each large-BAR peer, in GiB; 0 = the largest size that peer advertises (default)");
+
+/*
+ * How far the packer may walk a card down when the aperture disagrees. A CMP's
+ * BAR1 is its framebuffer view - a smaller one is a card whose driver cannot
+ * initialise - so a CMP stays at its ask unless this says otherwise; a peer
+ * uses the big BAR1 only for P2P and may go as small as it will go.
+ */
+static ullong bar1_min_gib;
+module_param(bar1_min_gib, ullong, 0444);
+MODULE_PARM_DESC(bar1_min_gib, "smallest BAR1 a CMP may be shrunk to, in GiB; 0 = never shrink it below its ask (default)");
+
+static ullong peer_bar1_min_gib;
+module_param(peer_bar1_min_gib, ullong, 0444);
+MODULE_PARM_DESC(peer_bar1_min_gib, "smallest BAR1 a peer may be shrunk to, in GiB; 0 = as small as the card allows (default)");
 
 static ullong bar3_mib = 32;
 module_param(bar3_mib, ullong, 0444);
@@ -258,6 +281,94 @@ static int rebar_ctrl_pos(struct pci_dev *dev, int bar)
 	return pos;
 }
 
+/* Nothing sane has a bigger BAR1 than this: a computed size above it means the
+ * capability was never readable, and 2 PiB of BAR1 would be a nonsense request
+ * rather than something the packer could ever place.
+ */
+#define BAR1_MAX_ASK		SZ_1T
+
+/* The largest BAR1 this card advertises through ReBAR, 0 when it advertises
+ * none: the size the card itself says it can reach, which is what "as big as
+ * possible" means when the caller did not name a size.
+ */
+static u64 card_max_bar1(struct pci_dev *dev)
+{
+	u32 mask = pci_rebar_get_possible_sizes(dev, 1);
+	u64 top;
+
+	/* All ones is what config space says when the device is not answering -
+	 * a GPU in D3 has no ReBAR capability to read - and no mask at all is
+	 * the same answer in a different form.
+	 */
+	if (!mask || mask == ~0U)
+		return 0;
+
+	top = (u64)SZ_1M << (fls(mask) - 1);
+	if (top > BAR1_MAX_ASK) {
+		pr_warn(DRV_NAME ": %s: ReBAR mask %#x claims a BAR1 of %llu MiB, ignoring it\n",
+			pci_name(dev), mask, top >> 20);
+		return 0;
+	}
+	return top;
+}
+
+/*
+ * The BAR1 size to ask this particular card for: the parameter when it names
+ * one, otherwise the biggest the card advertises. Different models in one tree
+ * therefore each get their own size - bar1_gib=0 (the default) is what makes a
+ * CMP, an A100 and whatever arrives next need no per-box parameters.
+ *
+ * Returns 0 when neither answers, which is not something to lay out.
+ */
+static u64 bar1_want(struct pci_dev *dev, bool cmp)
+{
+	u64 ask = (cmp ? bar1_gib : peer_bar1_gib) * SZ_1G;
+	u64 top = card_max_bar1(dev);
+
+	if (ask)
+		return ask;
+	if (top)
+		return top;
+	/* A CMP without a ReBAR advertisement still has to end up able to map
+	 * its framebuffer, which is 64 GiB on the card this project was written
+	 * for; a peer that advertises nothing is simply not a large-BAR card.
+	 */
+	if (cmp) {
+		pr_info(DRV_NAME ": %s: no ReBAR advertisement, asking for %llu MiB anyway\n",
+			pci_name(dev), (u64)CMP_FB_BAR1 >> 20);
+		return CMP_FB_BAR1;
+	}
+	return 0;
+}
+
+/*
+ * The smallest BAR1 this card may be shrunk to while the packer looks for room.
+ * A CMP pinned to its ask by default: below the framebuffer size it is a card
+ * whose driver cannot initialise, so the packer has to route around it rather
+ * than make it useless. A peer's big BAR1 only buys P2P bandwidth, so it may go
+ * as small as the card will go.
+ */
+static u64 bar1_floor(struct pci_dev *dev, bool cmp, u64 want)
+{
+	u64 min = (cmp ? bar1_min_gib : peer_bar1_min_gib) * SZ_1G;
+
+	if (!min)
+		return cmp ? want : 0;
+	if (min > want) {
+		/*
+		 * "never below X" on a card that was only asked for less than
+		 * X is not a contradiction - the card still gets the size it
+		 * was asked for and there is nothing to shrink - but the
+		 * parameter did not say what it was read to say, so say so.
+		 */
+		pr_warn(DRV_NAME ": %s: %s floor of %llu MiB is above the %llu MiB asked for: the ask wins, this card cannot give way\n",
+			pci_name(dev), cmp ? "bar1_min_gib" : "peer_bar1_min_gib",
+			min >> 20, want >> 20);
+		return want;
+	}
+	return min;
+}
+
 static resource_size_t dev_pref_size(struct pci_dev *dev)
 {
 	resource_size_t size = 0;
@@ -266,13 +377,16 @@ static resource_size_t dev_pref_size(struct pci_dev *dev)
 	/*
 	 * What we intend the card to end up with, not what the firmware gave
 	 * it: the windows in front of it have to be sized for that. The same
-	 * parameters drive the packer in mode 5, so the two paths cannot drift
-	 * apart.
+	 * resolution the packer uses in mode 5 (bar1_want()), so the two paths
+	 * cannot drift apart.
 	 */
-	if (is_cmp(dev))
-		return bar1_gib * SZ_1G + bar3_mib * SZ_1M;
-	if (is_a100(dev))
-		return peer_bar1_gib * SZ_1G + bar3_mib * SZ_1M;
+	if (is_cmp(dev) || is_a100(dev)) {
+		u64 want = bar1_want(dev, is_cmp(dev));
+
+		if (!want)
+			return 0;
+		return want + bar3_mib * SZ_1M;
+	}
 
 	for (i = 0; i < PCI_STD_NUM_BARS; i++) {
 		struct resource *r = &dev->resource[i];
@@ -643,8 +757,11 @@ static void release_walk(struct pci_bus *bus)
 
 /*
  * Alignment a bus window needs so that a directly attached large BAR can
- * still be placed at an aligned offset inside it. A 128 GiB A100 BAR plus
- * its 32 MiB BAR3 only fits a 128 GiB-aligned window; the CMP needs 64 GiB.
+ * still be placed at an aligned offset inside it: the size of the biggest BAR1
+ * that will live there. A 64 GiB CMP BAR1 needs a 64 GiB-aligned window; an
+ * A100 taking its advertised 128 GiB needs a 128 GiB-aligned one, which is what
+ * this replaced - an earlier version asked for 64 GiB for both and so capped
+ * the peer at half its size, the reason that box needed mode 5 at all.
  * Buses whose children are bridges keep the 64 GiB default so the overall
  * tree stays packable.
  */
@@ -654,12 +771,15 @@ static resource_size_t bus_direct_align(struct pci_bus *bus)
 	resource_size_t align = 0;
 
 	list_for_each_entry(dev, &bus->devices, bus_list) {
+		resource_size_t want;
+
 		if (dev->subordinate)
 			continue;
-		if (is_cmp(dev))
-			align = max(align, SZ_64G);
-		else if (is_a100(dev))
-			align = max(align, SZ_64G);
+		if (!is_cmp(dev) && !is_a100(dev))
+			continue;
+		want = bar1_want(dev, is_cmp(dev));
+		if (want > align)
+			align = want;
 	}
 	return align;
 }
@@ -958,7 +1078,14 @@ static int prepare_gpu(struct pci_dev *dev, bool do_commit)
 {
 	struct resource *r1 = &dev->resource[1];
 	struct resource *r3 = &dev->resource[3];
+	u64 want = bar1_want(dev, is_cmp(dev));
 	u16 cmd = 0;
+
+	if (!want) {
+		pr_err(DRV_NAME ": %s: no BAR1 size to ask for: the card advertises none and the parameter is 0\n",
+		       pci_name(dev));
+		return -EINVAL;
+	}
 
 	pr_info(DRV_NAME ": GPU %s: BAR1 %#llx/%#llx BAR3 %#llx/%#llx -> %llu MiB/%llu MiB\n",
 		pci_name(dev),
@@ -966,7 +1093,7 @@ static int prepare_gpu(struct pci_dev *dev, bool do_commit)
 		(unsigned long long)resource_size(r1),
 		(unsigned long long)r3->start,
 		(unsigned long long)resource_size(r3),
-		bar1_gib * SZ_1G >> 20, bar3_mib);
+		want >> 20, bar3_mib);
 
 	if (!do_commit)
 		return 0;
@@ -982,7 +1109,7 @@ static int prepare_gpu(struct pci_dev *dev, bool do_commit)
 		pci_write_config_word(dev, PCI_COMMAND,
 				      cmd & ~PCI_COMMAND_MEMORY);
 
-	if (unlock_rebar(dev, bar1_gib * SZ_1G)) {
+	if (unlock_rebar(dev, want)) {
 		pci_write_config_word(dev, PCI_COMMAND, cmd);
 		return -EIO;
 	}
@@ -992,7 +1119,7 @@ static int prepare_gpu(struct pci_dev *dev, bool do_commit)
 
 	/* size only: the PCI core picks the address in this mode */
 	r1->start = 0;
-	r1->end = bar1_gib * SZ_1G - 1;
+	r1->end = want - 1;
 	r1->flags |= IORESOURCE_MEM | IORESOURCE_PREFETCH |
 		     IORESOURCE_MEM_64 | IORESOURCE_SIZEALIGN;
 
@@ -1017,12 +1144,18 @@ static int prepare_a100(struct pci_dev *dev)
 	struct resource *r1 = &dev->resource[1];
 	struct resource *r3 = &dev->resource[3];
 	u32 sizes = pci_rebar_get_possible_sizes(dev, 1);
-	u64 want = peer_bar1_gib * SZ_1G;
+	u64 want = bar1_want(dev, false);
 	int idx = pci_rebar_bytes_to_size(want);
 	int cap = pci_find_ext_capability(dev, PCI_EXT_CAP_ID_REBAR);
 	int pos;
 	u32 ctrl;
 	u16 cmd = 0;
+
+	if (!want) {
+		pr_err(DRV_NAME ": %s: no BAR1 size to ask for: the card advertises none and peer_bar1_gib is 0\n",
+		       pci_name(dev));
+		return -EINVAL;
+	}
 
 	pr_info(DRV_NAME ": peer %s: possible BAR1 sizes=%#x, %llu MiB index=%d\n",
 		pci_name(dev), sizes, want >> 20, idx);
@@ -1454,6 +1587,7 @@ struct shim_target {
 	struct pci_dev *pdev;
 	bool cmp;			/* needs the vendor PCFG unlock */
 	u64 want;			/* BAR1 size we asked for */
+	u64 floor;			/* never shrink this card below it */
 	u64 supported[SHIM_MAX_SIZES];	/* BAR1 sizes the card offers */
 	int nsupported;
 	int bus_idx;			/* index into tree.bus[] */
@@ -1586,6 +1720,7 @@ static int collect_tree(struct shim_tree *t)
 	for_each_pci_dev(dev) {
 		bool cmp;
 		u64 want;
+		u64 floor;
 
 		if (!is_target(dev))
 			continue;
@@ -1595,11 +1730,27 @@ static int collect_tree(struct shim_tree *t)
 			return -E2BIG;
 		}
 		cmp = is_cmp(dev);
-		want = (cmp ? bar1_gib : peer_bar1_gib) * SZ_1G;
+		want = bar1_want(dev, cmp);
+		floor = bar1_floor(dev, cmp, want);
+		if (!want) {
+			pr_err(DRV_NAME ": %s: no BAR1 size to ask for: the card advertises none and %s is 0\n",
+			       pci_name(dev), cmp ? "bar1_gib" : "peer_bar1_gib");
+			pci_dev_put(dev);
+			return -EINVAL;
+		}
 		found[nfound][0] = dev->bus->number;
 		found[nfound][1] = dev->devfn;
-		pr_info(DRV_NAME ": target %s %s: want BAR1 %llu MiB + BAR3 %llu MiB, bus idx pending\n",
+		/*
+		 * floor 0 is not "may be zero": it means the card has no floor
+		 * of its own and may go to the bottom of its ladder, which the
+		 * `ask bus idx` line later spells out as a number. Say that
+		 * here too, or a reader takes 0 for the smallest BAR1.
+		 */
+		pr_info(DRV_NAME ": target %s %s: want BAR1 %llu MiB%s, floor %llu MiB%s, BAR3 %llu MiB, bus idx pending\n",
 			pci_name(dev), cmp ? "cmp" : "peer", want >> 20,
+			(cmp ? bar1_gib : peer_bar1_gib) ? "" : " (the card's own maximum)",
+			floor >> 20,
+			floor ? "" : " (none: down to the bottom of its ladder)",
 			bar3_mib * SZ_1M >> 20);
 		nfound++;
 	}
@@ -1617,7 +1768,8 @@ static int collect_tree(struct shim_tree *t)
 		}
 		tg->pdev = dev;		/* the reference we just took */
 		tg->cmp = is_cmp(dev);
-		tg->want = (tg->cmp ? bar1_gib : peer_bar1_gib) * SZ_1G;
+		tg->want = bar1_want(dev, tg->cmp);
+		tg->floor = bar1_floor(dev, tg->cmp, tg->want);
 		tg->bar1 = tg->want;
 		tg->bar3 = bar3_mib * SZ_1M;
 		tg->nsupported = target_ladder(dev, tg->want, tg->supported,
@@ -1997,6 +2149,16 @@ static int check_plan(struct shim_tree *t)
 			       pci_name(tg->pdev), dp->bar1_size >> 20);
 			return -EOPNOTSUPP;
 		}
+		/* The packer respects the floor; this is the second copy of that
+		 * rule, so a card that cannot work with a smaller BAR1 is never
+		 * written one because the packing code got it wrong.
+		 */
+		if (tg->floor && dp->bar1_size < tg->floor) {
+			pr_err(DRV_NAME ": %s BAR1 %llu MiB is below its floor of %llu MiB\n",
+			       pci_name(tg->pdev), dp->bar1_size >> 20,
+			       tg->floor >> 20);
+			return -EINVAL;
+		}
 	}
 
 	return 0;
@@ -2176,6 +2338,7 @@ static int apply5(bool do_commit)
 		dreq[i].bus = t.tg[i].bus_idx;
 		dreq[i].bar1_size = t.tg[i].bar1;
 		dreq[i].bar3_size = t.tg[i].bar3;
+		dreq[i].bar1_min = t.tg[i].floor;
 		memcpy(dreq[i].sizes, t.tg[i].supported,
 		       sizeof(u64) * t.tg[i].nsupported);
 		dreq[i].nsizes = t.tg[i].nsupported;
@@ -2189,15 +2352,17 @@ static int apply5(bool do_commit)
 	for (i = 0; i < t.ntargets; i++) {
 		struct shim_dev_req *d = &dreq[i];
 
-		/* the ladder's ends and where the request sits on it: a card
-		 * whose bottom is higher than anyone expects is the usual
-		 * reason a layout does not close
+		/* the ladder's ends, where the request sits on it, and the
+		 * floor: a card whose bottom is higher than anyone expects is
+		 * the usual reason a layout does not close, and a card on a
+		 * floor cannot give way at all
 		 */
-		pr_info(DRV_NAME ": ask bus idx %d for %llu MiB BAR1 + %llu MiB BAR3, %d size(s) %llu MiB..%llu MiB, asked for #%d\n",
+		pr_info(DRV_NAME ": ask bus idx %d for %llu MiB BAR1 + %llu MiB BAR3, %d size(s) %llu MiB..%llu MiB, asked for #%d, floor %llu MiB\n",
 			d->bus, d->bar1_size >> 20, d->bar3_size >> 20,
 			d->nsizes, d->nsizes ? d->sizes[0] >> 20 : 0ULL,
 			d->nsizes ? d->sizes[d->nsizes - 1] >> 20 : 0ULL,
-			shim_size_index(d));
+			shim_size_index(d),
+			d->nsizes ? d->sizes[shim_floor_index(d)] >> 20 : 0ULL);
 	}
 	pr_info(DRV_NAME ": packing %d BAR pair(s) into %#llx-%#llx, %d range(s) to keep out, %d to hold, fit=%s\n",
 		t.ntargets, t.lo, t.hi, c.nforeign, c.nhold,
@@ -2210,11 +2375,11 @@ static int apply5(bool do_commit)
 		shim_u64 widest, least = 0;
 
 		for (i = 0; i < t.ntargets; i++) {
-			/* the bottom of the ladder: the most this card can
-			 * ever be reduced to, requested or not
+			/* the smallest this card may become: the bottom of its
+			 * ladder, or its floor, whichever is higher
 			 */
 			least += dreq[i].nsizes ?
-				dreq[i].sizes[dreq[i].nsizes - 1] : 0;
+				dreq[i].sizes[shim_floor_index(&dreq[i])] : 0;
 			least += dreq[i].bar3_size;
 		}
 		pr_err(DRV_NAME ": no layout fits %#llx-%#llx with %s sizes; the cards stay as they are\n",
@@ -2437,8 +2602,9 @@ static int __init cmp_rebar_shim_init(void)
 		       cmp_devices, peer_devices);
 		return -EINVAL;
 	}
-	if (!bar1_gib || !is_power_of_2(bar1_gib)) {
-		pr_err(DRV_NAME ": bar1_gib=%llu: each CMP needs a power-of-two BAR1 in GiB\n",
+	/* 0 is the auto size, taken from each card's own ReBAR advertisement. */
+	if (bar1_gib && !is_power_of_2(bar1_gib)) {
+		pr_err(DRV_NAME ": bar1_gib=%llu: a CMP's BAR1 has to be a power-of-two size in GiB (0 for the size the card advertises)\n",
 		       bar1_gib);
 		return -EINVAL;
 	}
@@ -2447,14 +2613,25 @@ static int __init cmp_rebar_shim_init(void)
 		       bar3_mib);
 		return -EINVAL;
 	}
+	if (bar1_min_gib && !is_power_of_2(bar1_min_gib)) {
+		pr_err(DRV_NAME ": bar1_min_gib=%llu: not a power-of-two size in GiB\n",
+		       bar1_min_gib);
+		return -EINVAL;
+	}
 	/* A box with no peers in it never looks at peer_bar1_gib, and a box
-	 * with peers cannot be laid out without it: check it against the
-	 * cards the ID lists can actually match.
+	 * with peers cannot be laid out without it: check it against the cards
+	 * the ID lists can actually match.
 	 */
-	if ((n_peer_ids || peer_class) &&
-	    (!peer_bar1_gib || !is_power_of_2(peer_bar1_gib))) {
-		pr_err(DRV_NAME ": peer_bar1_gib=%llu: each peer needs a power-of-two BAR1 in GiB (0 to mean there are no peers, with peer_devices= and peer_class=0)\n",
+	if ((n_peer_ids || peer_class) && peer_bar1_gib &&
+	    !is_power_of_2(peer_bar1_gib)) {
+		pr_err(DRV_NAME ": peer_bar1_gib=%llu: a peer's BAR1 has to be a power-of-two size in GiB (0 for the size the card advertises; no peers at all is peer_devices= with peer_class=0)\n",
 		       peer_bar1_gib);
+		return -EINVAL;
+	}
+	if ((n_peer_ids || peer_class) && peer_bar1_min_gib &&
+	    !is_power_of_2(peer_bar1_min_gib)) {
+		pr_err(DRV_NAME ": peer_bar1_min_gib=%llu: not a power-of-two size in GiB\n",
+		       peer_bar1_min_gib);
 		return -EINVAL;
 	}
 

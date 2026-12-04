@@ -5,12 +5,15 @@ front of NVIDIA CMP 170HX GPUs and gives each card a **64 GiB BAR1 + 32 MiB
 BAR3 before `nvidia.ko` probes** - one module in the initramfs, no kernel
 patch and no custom kernel image.
 
-The windows are *packed*, not stacked: BAR3 goes into the alignment gap BAR1
-leaves anyway, ranges the firmware already gave somebody else are routed
-around, and BAR1 walks down the sizes the card advertises when the aperture
-still disagrees. Which cards are there, how many and where they hang is worked
-out at load time, so the same module has been used on 3x CMP 170HX and on a
-mixed tree of 2x A100 + 1x CMP 170HX.
+The windows are *packed*, not stacked. Because a 64-bit prefetchable BAR must start
+on a boundary of its own size anyway, the BAR1s are laid back to back and each
+card's BAR3 is tucked into the alignment gap its own BAR1 leaves empty - a BAR3
+never sits between two BAR1s and never buys an alignment step of its own. Ranges
+the firmware already gave somebody else are routed around, and every card asks for
+the largest BAR1 *it* advertises; when the aperture disagrees the weakest card gives
+way first, never past a floor a card cannot live below. Which cards are there, how
+many and where they hang is worked out at load time, so the same module has been
+used on 3x CMP 170HX and on a mixed tree of 2x A100 + 1x CMP 170HX.
 
 Experimental; it rewrites PCI bridge windows and vendor GPU registers - see
 [Safety and limitations](#safety-and-limitations). AI-assisted, validated on real hardware
@@ -147,9 +150,11 @@ On `mode=5 commit=1`, before root is mounted and NVIDIA probes, the shim:
 3. turns what the firmware left into constraints: the ranges another root port
    owns, the window of a switch port it does not reprogram, the prefetchable BAR
    of a device it does not move;
-4. packs it all with `shim_plan.h`: BAR3 below its BAR1 in the alignment gap,
-   largest BAR1 first, first fit over the space that is actually free, walking
-   BAR1 down the supported sizes until the aperture agrees;
+4. packs it all with `shim_plan.h`: BAR1s back to back on their own alignment
+   boundaries, each BAR3 in the gap its own BAR1 leaves, largest first, first fit
+   over the space that is actually free; when the aperture disagrees, the smallest
+   advertised BAR1 gives way first, one supported size at a time, never below a
+   card's floor;
 5. re-checks the answer against the live resource tree, then per GPU forces D0,
    unlocks ReBAR over BAR0 MMIO (`CYA=0x30`, `BAR1_CONFIG=0x8000000a`), resizes
    BAR1/BAR3, writes the bridge windows and reads everything back; a failure
@@ -166,15 +171,38 @@ not modify the kernel, distro modules, or the NVIDIA driver. Details:
 
 ## What the packing buys
 
-| Cards | BAR1 + BAR3 end to end | Packed |
-|---|---:|---:|
-| 3x CMP 170HX, 64 GiB BAR1 | 384 GiB | 256 GiB + 32 MiB |
-| 2x A100 + 1x CMP 170HX, 128/128/64 GiB BAR1 | 640 GiB | 384 GiB + 32 MiB |
+```text
+end to end, what firmware does                      window: 640 GiB
 
-Both are from the unit tests (`make test`), on the two trees this project has
-been validated on. The real demand is only 320 GiB + 96 MiB in the second row;
-stacking BAR3 behind BAR1 makes the address space pay for three extra alignment
-steps, and a consumer host bridge does not have them.
+  0x2000000000  [BAR1 A100#1   128 GiB  ][BAR3]  . . .
+  0x6000000000  [BAR1 A100#2   128 GiB  ][BAR3]  . . .
+  0xc000000000  [BAR1 CMP       64 GiB  ][BAR3]  .
+                each ". " is a whole alignment step paid for 32 MiB of BAR3
+
+packed, mode 5                                      window: 384 GiB + 32 MiB
+
+  0x1ffe000000  [BAR3]              <- the gap BAR1#1's own alignment leaves empty
+  0x2000000000  [BAR1 A100#1  128 GiB]
+  0x4000000000  [BAR1 A100#2  128 GiB][BAR3]     <- inside its own aligned slot
+  0x6ffe000000  [BAR3]              <- the gap BAR1#3's own alignment leaves empty
+  0x7000000000  [BAR1 CMP      64 GiB]
+```
+
+| Cards | End to end | Packed | The BARs really are |
+|---|---:|---:|---:|
+| 3x CMP 170HX, 64 GiB BAR1 | 384 GiB | 256 GiB + 32 MiB | 192 GiB + 96 MiB |
+| 2x A100 + 1x CMP, 128/128/64 GiB BAR1 | 640 GiB | 384 GiB + 32 MiB | 320 GiB + 96 MiB |
+
+Both rows come from the unit tests (`make test`) on the two trees this project has
+been validated on, and `mode=0` prints the same two numbers for your machine.
+Sizes are per card and read from the card: `bar1_gib=0` (default) means "the largest
+BAR1 this card advertises", so an A100 next to a CMP next to something nobody has
+added to the source yet needs no parameter. When the aperture cannot hold what every
+card asked for, the packer steps the *smallest* advertised BAR1 down first, one size
+the card itself supports at a time - a CMP never goes below its framebuffer view
+unless you say it may (`bar1_min_gib`), because a CMP with half a BAR1 is a card
+whose driver cannot initialise. The whole layout is then re-derived and checked
+before a single register is written.
 
 ## Layout (tested tree, `mode=1`)
 
@@ -213,9 +241,12 @@ the same PEX88096, host bridge window `0xe20000000-0x7fffffffff`:
 | `06:00.0` (A100) | `0x4000000000-0x5fffffffff` | `0x6000000000-0x6001ffffff` |
 | `09:00.0` (CMP) | `0x7000000000-0x7fffffffff` | `0x6ffe000000-0x6fffffffff` |
 
-Every BAR1 is aligned to its own size, every BAR3 sits in the gap its BAR1
-leaves, and the top window is the 384 GiB + 32 MiB those six ranges actually
-need. Note `bar1_gib=64 peer_bar1_gib=128`: the peer cards get their own size.
+Every BAR1 is aligned to its own size and each is placed back to back with the
+next, every BAR3 sits in the alignment gap its own BAR1 leaves rather than between
+two BAR1s, and the top window is the 384 GiB + 32 MiB those six ranges actually
+need. That box was configured with `bar1_gib=64 peer_bar1_gib=128`; leaving both at
+0 - the default - takes 128 GiB and 64 GiB from the two cards' own ReBAR
+advertisements and comes to the same layout with no size in the configuration.
 
 ## Safety and limitations
 

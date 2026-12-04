@@ -68,6 +68,17 @@ Config B:
 options cmp_rebar_shim mode=5 commit=1 peer_devices=20b5 bar1_gib=64 peer_bar1_gib=128
 ```
 
+That is what the box was booted with, sizes named explicitly. With today's
+defaults the same layout comes out of
+
+```ini
+options cmp_rebar_shim mode=5 commit=1 peer_devices=20b5
+```
+
+because `bar1_gib` and `peer_bar1_gib` are both 0: the CMP is asked for the 64 GiB
+and each A100 for the 128 GiB their own ReBAR capability advertises. Naming sizes
+is now the override, not the requirement.
+
 ## Window layout (Config A, `mode=1`)
 
 Root prefetchable window: `0xe40000000-0x7fffffffff`. The iGPU aperture
@@ -101,7 +112,7 @@ flags set by the PCI core).
 | PCIe switch | Broadcom PEX880xx, same tree as Config A |
 | Root port | AMD `00:01.1` (AMD Renoir/Cezanne host bridge) |
 | GPU BDFs | `05:00.0`, `06:00.0` (A100), `09:00.0` (CMP) |
-| BAR1 requested | 128 GiB / 128 GiB / 64 GiB (`peer_bar1_gib=128 bar1_gib=64`) |
+| BAR1 requested | 128 GiB / 128 GiB / 64 GiB (`peer_bar1_gib=128 bar1_gib=64`; both default to 0 now, which reads those two numbers out of the cards' own ReBAR masks) |
 | ReBAR capability | 12 sizes on the A100s, 11 on the CMP (`mask 0x1ffc0`) |
 
 ## Layout (Config B, `mode=5`)
@@ -124,6 +135,31 @@ Top window `0x1ffe000000-0x7fffffffff` = 384 GiB + 32 MiB, where laying BAR3
 out end to end would need 640 GiB; the BARs themselves are 320 GiB + 96 MiB.
 Every BAR1 is aligned to its own size, and each BAR3 sits in the gap its own
 BAR1 leaves - that difference is what made this box possible at all.
+
+### The same plan with no size named anywhere
+
+`mode=0` on the live box, module parameters at their defaults - nobody told it
+that an A100 is a 128 GiB card or a CMP is a 64 GiB one:
+
+```text
+cmp_rebar_shim: target 0000:05:00.0 peer: want BAR1 131072 MiB (the card's own maximum), floor 0 MiB, BAR3 32 MiB, bus idx pending
+cmp_rebar_shim: target 0000:09:00.0 cmp: want BAR1 65536 MiB (the card's own maximum), floor 65536 MiB, BAR3 32 MiB, bus idx pending
+cmp_rebar_shim: ask bus idx 8 for 65536 MiB BAR1 + 32 MiB BAR3, 11 size(s) 65536 MiB..64 MiB, asked for #0, floor 65536 MiB
+cmp_rebar_shim: ask bus idx 4 for 131072 MiB BAR1 + 32 MiB BAR3, 12 size(s) 131072 MiB..64 MiB, asked for #0, floor 64 MiB
+cmp_rebar_shim: packed top window 0x1ffe000000-0x7fffffffff (393248 MiB); BAR1 then BAR3 would need 655360 MiB, the BARs themselves are 327776 MiB
+```
+
+Each card read its own maximum out of its ReBAR capability, every card was
+`asked for #0` (nothing shrunk), the CMP's floor was its own 64 GiB while the
+peers could go to the bottom of their ladders, and the window that came out is
+the one in the table above. A `floor 0 MiB` on a peer means no floor of its own,
+which the `ask` line spells out as its ladder's bottom.
+
+Two things this probe does *not* prove: it is a dry run, so no register was
+written, and the machine's tree was still in the firmware's arrangement at the
+time, so nothing had to be kept out (`0 range(s) to keep out`). The four
+keep-out ranges of the table above are the state this box is normally booted
+in, and that case is what `tests/test_plan.c` drives.
 
 ## Boot log (Config A, trimmed)
 

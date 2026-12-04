@@ -19,6 +19,8 @@ stuck in `D`.
 | `no device IDs given (cmp_devices= peer_devices=)` | both lists emptied and `peer_class=0` | give it something to look for |
 | `bar1_gib=...: each CMP needs a power-of-two BAR1 in GiB` | typo in a size, or `peer_bar1_gib` set on a CMP-only box | powers of two; `peer_bar1_gib=0` with `peer_devices=` and `peer_class=0` |
 | `no layout fits ... with the smallest supported sizes` | the aperture is genuinely too small for what was asked | read the three lines that follow, below |
+| `%s BAR1 ... is below its floor of ... MiB` | the packer returned a card smaller than it may be | our bug or a parameter conflict (`bar1_min_gib` above what the layout can give); report it with the `mode=0` log |
+| `no BAR1 size to ask for: the card advertises none and ... is 0` | auto sizes with a card whose ReBAR mask reads 0 | name the size (`bar1_gib=` / `peer_bar1_gib=`), or check the ReBAR capability (`lspci -vv -s <bdf>`) |
 | `no layout fits ... with the requested sizes` | `fit_auto=0`, so shrinking was refused | lower `bar1_gib` / `peer_bar1_gib`, or `fit_auto=1` |
 | `the ... reserved range(s) leave nothing at all inside ...` | the whole usable range is occupied | free it in the BIOS (above-4G decoding, MMIO size), or aim elsewhere with `top_start`/`top_end` |
 | `... sticks out of the usable ...: no window of ours can reach over it` | a bridge window of a subtree we do not move lies outside the aperture | benign warning; if *that* device's MMIO is broken afterwards, this is why |
@@ -45,17 +47,24 @@ stuck in `D`.
 The module does not give up quietly; the lines after it are the diagnosis:
 
 ```text
-cmp_rebar_shim: ask bus idx 4 for 131072 MiB BAR1 + 32 MiB BAR3, 12 size(s) 131072 MiB..64 MiB, asked for #0
+cmp_rebar_shim: ask bus idx 4 for 131072 MiB BAR1 + 32 MiB BAR3, 12 size(s) 131072 MiB..64 MiB, asked for #0, floor 131072 MiB
 cmp_rebar_shim: packing 3 BAR pair(s) into 0xe20000000-0x7fffffffff, 4 range(s) to keep out, 0 to hold, fit=auto
 cmp_rebar_shim: no layout fits 0xe20000000-0x7fffffffff with the smallest supported sizes; the cards stay as they are
 cmp_rebar_shim: the BARs alone are 327776 MiB; at the bottom of every ladder they would be 208 MiB
 cmp_rebar_shim: the 4 reserved range(s) leave 0x200000000-0xfffffffff, 511 MiB of it
 ```
 
-- The **ladder** line says what the card advertises. If the bottom is higher than the
-  space you have, no amount of `fit_auto` helps: the card cannot be made smaller.
+- The **ladder** line says what the card advertises; the **floor** on the same line
+  says how far it may be taken. A CMP's floor is its own ask by default, because
+  64 GiB is the view onto its framebuffer: the packer shrinks the peers around it
+  before it makes a CMP useless. If the only way the aperture closes is to shrink a
+  card you pinned, that is the answer - lower `bar1_min_gib` /
+  `peer_bar1_min_gib`, or free address space.
+- If the bottom is higher than the space you have, no amount of `fit_auto` helps: the
+  card cannot be made smaller.
 - **the BARs alone** is what was asked for; **at the bottom of every ladder** is the
-  least it could ever be reduced to.
+  least every card may become given its floors - if that number still exceeds the
+  widest free block below, nothing can fit.
 - the **reserved ranges** line is the widest contiguous block the ranges it must keep
   out leave free. If it is smaller than the BAR total, the aperture - not the
   arithmetic - is the problem: something else already owns the address space

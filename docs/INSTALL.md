@@ -40,7 +40,7 @@ Check that the target list, the tree and the plan look like your machine:
 
 ```text
 cmp_rebar_shim: 3 target(s), 9 bridge window(s), host bridge window 0xe20000000-0x7fffffffff, usable 0xe20000000-0x7fffffffff
-cmp_rebar_shim: ask bus idx 4 for 131072 MiB BAR1 + 32 MiB BAR3, 12 size(s) 131072 MiB..64 MiB, asked for #0
+cmp_rebar_shim: ask bus idx 4 for 131072 MiB BAR1 + 32 MiB BAR3, 12 size(s) 131072 MiB..64 MiB, asked for #0, floor 131072 MiB
 cmp_rebar_shim: keep 0x1000000000-0x1fffffffff out of the BARs (PCI Bus 0000:00:01.2, window none)
 cmp_rebar_shim: packed top window 0x1ffe000000-0x7fffffffff (393248 MiB); BAR1 then BAR3 would need 655360 MiB, the BARs themselves are 327776 MiB
 cmp_rebar_shim: window 0000:08:00.0 0x6ffe000000-0x7fffffffff
@@ -119,12 +119,13 @@ loaded one was told. The ones that decide the layout:
 
 | Parameter | Meaning |
 |---|---|
-| `bar1_gib` / `peer_bar1_gib` | BAR1 for the CMPs / for the peer cards (0 = no peers expected) |
+| `bar1_gib` / `peer_bar1_gib` | BAR1 for the CMPs / for the peer cards; **0 (the default) = the largest BAR1 that card advertises**, so a mixed tree needs no size per model. A CMP that advertises more than its framebuffer view is asked for that too - name `bar1_gib=64` to pin it to the framebuffer view instead |
+| `bar1_min_gib` / `peer_bar1_min_gib` | how far the packer may shrink a CMP / a peer; 0 = a CMP keeps its ask (its BAR1 is the framebuffer view) and a peer goes as small as it will go |
 | `bar3_mib` | BAR3 for every target |
 | `cmp_devices` / `peer_devices` | comma separated device IDs |
 | `peer_class` | 1 = also take any NVIDIA 3D controller whose BAR1 is already >= 1 GiB |
 | `top_start` / `top_end` | confine the layout to a range; 0 = the host bridge window |
-| `fit_auto` | 1 = walk BAR1 down the supported sizes; 0 = report no space instead |
+| `fit_auto` | 1 = give way from the smallest advertised BAR1, one supported size at a time, never below a floor; 0 = report no space instead |
 
 ## dracut
 

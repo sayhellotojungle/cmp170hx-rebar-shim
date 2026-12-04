@@ -25,8 +25,11 @@
  * 3. Searches candidate blocks - the aperture minus the ranges the top window
  *    may not cover (iGPU aperture, another root port) - so a fragmented
  *    aperture is still used.
- * 4. Walks each device's ReBAR-supported size list down, largest device
- *    first, until the plan fits, and reports how often it shrank.
+ * 4. Gives every card as much BAR1 as the aperture allows: each card asks for
+ *    its own largest supported size, and when the space disagrees the smallest
+ *    card gives way first, one supported size at a time, down to its floor. The
+ *    biggest card is the last to lose anything, and a floor of its own largest
+ *    size pins a card that cannot work with less.
  * 5. Never puts an address on something that belongs to somebody else; see
  *    struct shim_foreign / struct shim_hold_req for who may live where.
  *
@@ -51,7 +54,8 @@
 #define SHIM_MAX_BUS	32
 #define SHIM_MAX_RANGES	32
 #define SHIM_MAX_SIZES	16
-#define SHIM_MAX_TRIES	64
+#define SHIM_MAX_TRIES	64	/* steps past a range in one placement pass */
+#define SHIM_MAX_STEPS	512	/* ladder steps across all devices */
 
 typedef unsigned long long shim_u64;
 
@@ -65,8 +69,18 @@ struct shim_dev_req {
 	int bus;		/* index into buses[] this endpoint sits on */
 	shim_u64 bar1_size;	/* one entry of sizes[] */
 	shim_u64 bar3_size;	/* power of two, 0 = no BAR3 to place */
-	shim_u64 sizes[SHIM_MAX_SIZES];	/* supported BAR1 sizes, largest first */
+	shim_u64 sizes[SHIM_MAX_SIZES];	/* supported BAR1 sizes, largest first,
+					 * sizes[0] the size being asked for
+					 */
 	int nsizes;
+	/*
+	 * The smallest BAR1 this card may be given, or 0 for "as small as it
+	 * will go". A card that needs the whole framebuffer mapped - a CMP
+	 * 170HX - cannot work below its own largest size, so its floor is that
+	 * size and the packer will degrade the other cards around it rather
+	 * than hand back a layout whose driver cannot initialise.
+	 */
+	shim_u64 bar1_min;
 };
 
 /* One bridge window we program. */
@@ -217,6 +231,11 @@ static inline int shim_valid_devs(const struct shim_dev_req *devs, int ndevs,
 		if (devs[i].bar3_size && !shim_is_pow2(devs[i].bar3_size))
 			return 0;
 		if (devs[i].bar3_size > devs[i].bar1_size)
+			return 0;
+		/* A floor above the size being asked for is a contradiction, and
+		 * a floor the ladder cannot express would strand the device.
+		 */
+		if (devs[i].bar1_min > devs[i].bar1_size)
 			return 0;
 	}
 	return 1;
@@ -797,25 +816,60 @@ static inline int shim_size_index(const struct shim_dev_req *d)
 	return -1;
 }
 
-/* Step the largest BAR1 that still has a smaller supported size down one. */
-static inline int shim_shrink_largest(struct shim_dev_req *devs, int ndevs)
+/*
+ * The last ladder entry this card may be shrunk to: the smallest supported size
+ * that is still at least its floor. bar1_min = 0 means "as small as it goes".
+ * A BAR1 smaller than its own BAR3 is not a shape a BAR pair can have, so BAR3
+ * is the floor when nothing higher was asked for.
+ */
+static inline int shim_floor_index(const struct shim_dev_req *d)
+{
+	shim_u64 min = d->bar1_min;
+	int i, at = d->nsizes - 1;
+
+	if (!min || min < d->bar3_size)
+		min = d->bar3_size;
+	for (i = 0; i < d->nsizes; i++) {
+		if (d->sizes[i] >= min)
+			at = i;
+	}
+	return at;
+}
+
+/* Does @a rank below @b, i.e. should @a give way first? */
+static inline int shim_prio_lower(const struct shim_dev_req *a,
+				  const struct shim_dev_req *b)
+{
+	if (a->sizes[0] != b->sizes[0])
+		return a->sizes[0] < b->sizes[0];
+	return a->id > b->id;	/* equal capability: the later card gives way */
+}
+
+/*
+ * Step one card down: the lowest-priority one that is still above its floor and
+ * has a smaller supported size to take. Priority is the size the card can reach
+ * at best (sizes[0]) - the card that can be biggest is the one worth keeping
+ * big - so the aperture is filled from the top down and the weakest BAR is the
+ * one that pays for a tight window. A card pinned by its floor is skipped, and 0
+ * means every card already sits on its floor: this is as large as the cards can
+ * be, and as small as they may be.
+ */
+static inline int shim_shrink_next(struct shim_dev_req *devs, int ndevs)
 {
 	int i, at, pick = -1;
-	shim_u64 best = 0;
 
 	for (i = 0; i < ndevs; i++) {
 		at = shim_size_index(&devs[i]);
-		if (at < 0 || at + 1 >= devs[i].nsizes)
+		if (at < 0 || at >= shim_floor_index(&devs[i]))
 			continue;
-		if (pick < 0 || devs[i].bar1_size > best) {
+		if (pick < 0 || shim_prio_lower(&devs[i], &devs[pick]))
 			pick = i;
-			best = devs[i].bar1_size;
-		}
 	}
 	if (pick < 0)
 		return 0;
 
-	devs[pick].bar1_size = devs[pick].sizes[shim_size_index(&devs[pick]) + 1];
+	at = shim_size_index(&devs[pick]);
+	devs[pick].bar1_size = devs[pick].sizes[at + 1];
 	return 1;
 }
 
@@ -827,9 +881,13 @@ static inline int shim_shrink_largest(struct shim_dev_req *devs, int ndevs)
  * one pass through the aperture, straddling such a range and failing validation
  * even though the space either side of it is free.
  *
- * The first block that fits wins, because it is the lowest range the firmware
- * left free. When a block cannot hold the request, the largest device is
- * shrunk to its next supported size and retried.
+ * The size vector is walked in order of preference - start with every card at
+ * the size it was asked for, then give way from the lowest-priority card upward
+ * (see shim_shrink_next) - and at each step every candidate block is tried,
+ * lowest first. So the first plan that comes back is the one that gave up the
+ * least, not merely the one that fits the bottom of the aperture: a box that
+ * would have shrunk two cards to use a low block still gets its full sizes from
+ * a higher block.
  *
  * May lower devs[].bar1_size, and does on success: pass a scratch copy if you
  * need the original request afterwards.
@@ -844,7 +902,7 @@ static inline int shim_pack_fit(const struct shim_bus_req *buses, int nbuses,
 	struct shim_range blocks[SHIM_MAX_RANGES + 1];
 	shim_u64 want[SHIM_MAX_DEVS];
 	shim_u64 cur;
-	int i, b, s, nholes = 0, nblocks = 0, tries, ret, tail;
+	int i, b, s, nholes = 0, nblocks = 0, steps, ret, tail;
 
 	if (!shim_valid_tree(buses, nbuses) ||
 	    !shim_valid_devs(devs, ndevs, nbuses) ||
@@ -907,25 +965,32 @@ static inline int shim_pack_fit(const struct shim_bus_req *buses, int nbuses,
 	if (!nblocks)
 		return SHIM_ENOSPC;
 
-	for (b = 0; b < nblocks; b++) {
-		for (i = 0; i < ndevs; i++)
-			devs[i].bar1_size = want[i];
+	for (steps = 0; steps <= SHIM_MAX_STEPS; steps++) {
+		shim_u64 need = 0;
 
-		for (tries = 0; tries <= SHIM_MAX_TRIES; tries++) {
+		for (i = 0; i < ndevs; i++)
+			need += devs[i].bar1_size + devs[i].bar3_size;
+
+		for (b = 0; b < nblocks; b++) {
+			/* The BARs are disjoint: a block too small to hold them
+			 * all cannot hold a plan, however the alignment works out.
+			 */
+			if (blocks[b].end - blocks[b].start + 1 < need)
+				continue;
 			ret = shim_pack(buses, nbuses, devs, ndevs, c,
 					blocks[b].start, blocks[b].end, out);
 			if (ret == SHIM_OK) {
 				out->block = b;
-				out->shrinks = tries;
+				out->shrinks = steps;
 				if (shrinks)
-					*shrinks = tries;
+					*shrinks = steps;
 				return SHIM_OK;
 			}
 			if (ret != SHIM_ENOSPC)
 				return ret;	/* a bug, not a lack of room */
-			if (!allow_shrink || !shim_shrink_largest(devs, ndevs))
-				break;
 		}
+		if (!allow_shrink || !shim_shrink_next(devs, ndevs))
+			break;
 	}
 
 	for (i = 0; i < ndevs; i++)
