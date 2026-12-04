@@ -5,6 +5,13 @@ front of NVIDIA CMP 170HX GPUs and gives each card a **64 GiB BAR1 + 32 MiB
 BAR3 before `nvidia.ko` probes** - one module in the initramfs, no kernel
 patch and no custom kernel image.
 
+The windows are *packed*, not stacked: BAR3 goes into the alignment gap BAR1
+leaves anyway, ranges the firmware already gave somebody else are routed
+around, and BAR1 walks down the sizes the card advertises when the aperture
+still disagrees. Which cards are there, how many and where they hang is worked
+out at load time, so the same module has been used on 3x CMP 170HX and on a
+mixed tree of 2x A100 + 1x CMP 170HX.
+
 Experimental; it rewrites PCI bridge windows and vendor GPU registers - see
 [Safety and limitations](#safety-and-limitations). AI-assisted, validated on real hardware
 ([`docs/TESTED-CONFIG.md`](docs/TESTED-CONFIG.md)). Addresses, bus numbers,
@@ -35,8 +42,9 @@ driver logs `NVRM: CMP BAR1: final size = 65536 MB`, and P2P is verified with
 real 64 MiB `cuMemcpyPeer` transfers ([`tools/p2p_test.py`](tools/p2p_test.py)).
 
 The shim does **not**: unlock the framebuffer, implement BAR1-P2P (both
-cmpunlocker's job), or generalize - the sizes and PCFG offsets are for the
-CMP 170HX and this switch tree.
+cmpunlocker's job), or handle 32-bit BARs and non-prefetchable windows - the
+PCFG register offsets are for the CMP 170HX (TU102) and need verifying on other
+cards.
 
 ## Install (with cmpunlocker `--p2p`)
 
@@ -51,8 +59,10 @@ sudo ./install.sh --p2p --profile=8gb --no-passthrough --no-iommu
 
 # 2. this shim
 cd cmp-rebar-shim
-make
-sudo ./scripts/install.sh
+make && make test                 # the module, plus the packer checked off hardware
+sudo ./scripts/install.sh --mode=1   # the released path (what Config A boots)
+sudo ./scripts/install.sh --mode=5   # ...or the packed layout: peer cards, or
+                                     # an aperture too tight for the fixed window
 
 # 3. cold reboot (power cycle, not a warm reboot)
 # 4. verify
@@ -60,9 +70,17 @@ sudo ./scripts/verify.sh
 ```
 
 Step 2 copies the `.ko` to `/lib/modules/$(uname -r)/extra/`, writes
-`options cmp_rebar_shim mode=1 commit=1` to `/etc/modprobe.d/`, appends the
+`options cmp_rebar_shim mode=N commit=1` to `/etc/modprobe.d/`, appends the
 module to `/etc/initramfs-tools/modules`, and runs `depmod` + `update-initramfs`.
-Manual and dracut equivalents: [`docs/INSTALL.md`](docs/INSTALL.md).
+`--mode=1` is the released behaviour (resize BAR1 through ReBAR, then let the
+PCI core place everything inside the fixed 64 GiB top window), and it is what
+the 3x-CMP box has been cold-booted with. `--mode=5` is the packer: the mixed
+A100 + CMP box boots that layout, packed from the same algorithm, and the
+refactored commit path itself is new - probe it with `mode=0` first.
+`--opt KEY=VALUE` adds any other module parameter, repeatable, and is checked
+against the `.ko` so a typo cannot cost you a boot. Everything the parameters
+take is listed in [`etc/cmp-rebar-shim.conf`](etc/cmp-rebar-shim.conf). Manual
+and dracut equivalents: [`docs/INSTALL.md`](docs/INSTALL.md).
 
 If you installed the shim before cmpunlocker, re-run `sudo ./scripts/install.sh`
 after it. If NVIDIA is already loaded with a 64 MiB BAR1, load the shim on the
@@ -71,25 +89,34 @@ after it. If NVIDIA is already loaded with a 64 MiB BAR1, load the shim on the
 ## Try it first (no hardware writes)
 
 ```bash
-make
+make                                # the module, for the running kernel
+make test                           # packer + scripts, off hardware, no root
 
-sudo insmod ./cmp_rebar_shim.ko mode=0   # probe: GPUs, BARs, ReBAR caps, bridge windows
-sudo insmod ./cmp_rebar_shim.ko mode=2   # resource test: does a 384 GiB window fit (in-memory)
-sudo insmod ./cmp_rebar_shim.ko mode=1   # dry-run: per-bridge plan + fits-root-window check
+sudo insmod ./cmp_rebar_shim.ko mode=0    # probe + the layout mode 5 would write
 dmesg | tail -80
 sudo rmmod cmp_rebar_shim
 ```
 
-In the dry-run, check `root window`, `top needs` (384 GiB for the tested 3-card
-tree), `top allocation test: ret=0`, and the per-GPU `-> 64G/32M` lines. If the
-plan is wrong for your tree, do not install
-([`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md)).
+`mode=0` writes nothing at all, and it is the way to look at a machine nobody
+has run this on before. The lines that decide whether to go on:
+
+```text
+cmp_rebar_shim: 3 target(s), 9 bridge window(s), host bridge window 0xe20000000-0x7fffffffff, usable 0xe20000000-0x7fffffffff
+cmp_rebar_shim: keep 0x1000000000-0x1fffffffff out of the BARs (PCI Bus 0000:00:01.2, window none)
+cmp_rebar_shim: packed top window 0x1ffe000000-0x7fffffffff (393248 MiB); BAR1 then BAR3 would need 655360 MiB, the BARs themselves are 327776 MiB
+cmp_rebar_shim: 0000:05:00.0 BAR1 0x2000000000+131072 MiB BAR3 0x1ffe000000+32 MiB
+```
+
+The third line is the whole argument: the same three cards cost 384 GiB of
+window packed, against 640 GiB laid out end to end. `0 target(s)` means the PCI
+IDs did not match anything (`cmp_devices`/`peer_devices`), and `no layout fits
+...` says the aperture disagrees ([`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md)).
 
 Manual live commit, only when NVIDIA is unloaded:
 
 ```bash
 sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia 2>/dev/null || true
-sudo insmod ./cmp_rebar_shim.ko mode=1 commit=1   # expect "REBAR ctrl now ..." + 64G BARs
+sudo insmod ./cmp_rebar_shim.ko mode=5 commit=1   # expect "REBAR ctrl now ..." + big BARs
 sudo modprobe nvidia && sudo modprobe nvidia-uvm
 ```
 
@@ -110,25 +137,46 @@ output: [`docs/VERIFY.md`](docs/VERIFY.md).
 
 ## How it works
 
-On `mode=1 commit=1`, before root is mounted and NVIDIA probes, the shim:
+On `mode=5 commit=1`, before root is mounted and NVIDIA probes, the shim:
 
-1. finds the CMP GPUs (`10de:20c2` / `10de:2082`) and walks up to the top
-   switch bridge;
-2. computes each bridge's prefetchable window (64 GiB + 32 MiB per GPU) and
-   checks the fixed 384 GiB top window (starting at 64 GiB) fits the root
-   prefetchable window;
-3. per GPU: forces D0, waits for PCFG, unlocks ReBAR via BAR0 MMIO
-   (`CYA=0x30`, `BAR1_CONFIG=0x8000000a`, ReBAR size 16), resizes BAR1/BAR3 to
-   64 GiB / 32 MiB;
-4. releases the old child windows, sets the new bridge sizes, inserts the top
-   window, runs `pci_bus_assign_resources()`, programs the bridge registers and
-   re-enables memory decode.
+1. finds the targets (`cmp_devices` / `peer_devices` / `peer_class`) and walks
+   each one up to the host bridge, recording the bridge chain by pointer - bus
+   numbers appear in the log, never in a decision;
+2. reads each card's ReBAR capability, so the sizes it offers are the sizes the
+   shim may use;
+3. turns what the firmware left into constraints: the ranges another root port
+   owns, the window of a switch port it does not reprogram, the prefetchable BAR
+   of a device it does not move;
+4. packs it all with `shim_plan.h`: BAR3 below its BAR1 in the alignment gap,
+   largest BAR1 first, first fit over the space that is actually free, walking
+   BAR1 down the supported sizes until the aperture agrees;
+5. re-checks the answer against the live resource tree, then per GPU forces D0,
+   unlocks ReBAR over BAR0 MMIO (`CYA=0x30`, `BAR1_CONFIG=0x8000000a`), resizes
+   BAR1/BAR3, writes the bridge windows and reads everything back; a failure
+   part-way restores the old windows.
 
-It only touches prefetchable windows and CMP devices, and does not modify the
-kernel, distro modules, or the NVIDIA driver. Details:
+`mode=1` is the released behaviour: resize BAR1 through ReBAR, hand the sizes to
+`pci_bus_assign_resources()` and let the PCI core place the BARs inside a top
+window at the fixed 64 GiB start. It is kept so that the configuration that has
+been running keeps running; the packer is not involved.
+
+It only touches prefetchable windows and the cards it was told about, and does
+not modify the kernel, distro modules, or the NVIDIA driver. Details:
 [`docs/HOW-IT-WORKS.md`](docs/HOW-IT-WORKS.md).
 
-## Layout (tested tree)
+## What the packing buys
+
+| Cards | BAR1 + BAR3 end to end | Packed |
+|---|---:|---:|
+| 3x CMP 170HX, 64 GiB BAR1 | 384 GiB | 256 GiB + 32 MiB |
+| 2x A100 + 1x CMP 170HX, 128/128/64 GiB BAR1 | 640 GiB | 384 GiB + 32 MiB |
+
+Both are from the unit tests (`make test`), on the two trees this project has
+been validated on. The real demand is only 320 GiB + 96 MiB in the second row;
+stacking BAR3 behind BAR1 makes the address space pay for three extra alignment
+steps, and a consumer host bridge does not have them.
+
+## Layout (tested tree, `mode=1`)
 
 Root prefetchable window `0xe40000000-0x7fffffffff`; the shim uses the top
 window `0x1000000000-0x6fffffffff` (384 GiB), below the iGPU aperture at
@@ -154,39 +202,59 @@ Validated on: 3x CMP 170HX (`10de:20c2`), PEX88096, fnOS `6.18.18.c1107-trim`
 `amd_iommu=on iommu=pt pcie_aspm=off`. Full config and logs:
 [`docs/TESTED-CONFIG.md`](docs/TESTED-CONFIG.md).
 
+## Layout (mixed tree, `mode=5`)
+
+2x A100 (`10de:20b5`, 128 GiB BAR1) + 1x CMP 170HX (`10de:20c2`, 64 GiB) behind
+the same PEX88096, host bridge window `0xe20000000-0x7fffffffff`:
+
+| Device | BAR1 | BAR3 |
+|---|---|---|
+| `05:00.0` (A100) | `0x2000000000-0x3fffffffff` | `0x1ffe000000-0x1fffffffff` |
+| `06:00.0` (A100) | `0x4000000000-0x5fffffffff` | `0x6000000000-0x6001ffffff` |
+| `09:00.0` (CMP) | `0x7000000000-0x7fffffffff` | `0x6ffe000000-0x6fffffffff` |
+
+Every BAR1 is aligned to its own size, every BAR3 sits in the gap its BAR1
+leaves, and the top window is the 384 GiB + 32 MiB those six ranges actually
+need. Note `bar1_gib=64 peer_bar1_gib=128`: the peer cards get their own size.
+
 ## Safety and limitations
 
 - Rewrites bridge windows and GPU BARs. A wrong topology, an occupied top
   window, or wrong PCFG offsets can hang the box until a cold reboot. Test on
   non-production hardware and keep a recovery path (older GRUB kernel, live
   USB, or removal from the initramfs).
-- Run the dry-run (`mode=1`) and resource test (`mode=2`) before committing.
-- Hard-coded assumptions: 64 GiB BAR1 + 32 MiB BAR3 per CMP, a 384 GiB top
-  window at the fixed 64 GiB start (root window must contain it), and CMP 170HX
-  (TU102) PCFG offsets. Other hardware needs adaptation.
+- Run the probe (`mode=0`) first, on every box, before committing anything.
+- Still hardware-specific: the CMP 170HX (TU102) PCFG offsets, and ReBAR must be
+  implemented by the card. 32-bit BARs and non-prefetchable windows are out of
+  scope; `mode=1` keeps its fixed 64 GiB start.
+- One host bridge: targets hanging off two root ports is refused, not handled.
 - No DKMS - rebuild for each kernel update. Tested with `initramfs-tools`.
 
 ## Repo layout
 
 ```text
-cmp_rebar_shim.c       module source
-Makefile               kbuild wrapper
-scripts/install.sh     install module + modprobe + initramfs
+cmp_rebar_shim.c       module: discovery, constraints, hardware writes
+shim_plan.h            the packer: pure address arithmetic, no kernel, no PCI
+tests/test_plan.c      packer unit tests (host gcc, `make test`)
+tests/test_scripts.sh  verify.sh checked against a box made of files
+Makefile               kbuild wrapper; `make test`, `make check`
+scripts/shim-common.sh sysfs/dmesg/modprobe helpers the checks share
+scripts/install.sh     install module + modprobe options + initramfs
 scripts/uninstall.sh   remove the above
 scripts/check_boot_logs.sh  log-only boot diagnostics
-scripts/verify.sh      BAR checks + CUDA P2P transfer test
+scripts/verify.sh      BARs against the logged plan + CUDA P2P test
 tools/p2p_test.py      CUDA P2P test (ctypes, no nvcc)
 docs/                  install, ordering, internals, verify, troubleshooting
-etc/                   sample config snippets
+etc/                   the module parameters, documented
 ```
 
 ## Contributing
 
 AI-assisted project; if it breaks on your setup, hand an AI assistant this repo
-plus your logs (`dmesg`, `lspci -tv`, `/proc/iomem`, `mode=1` dry-run) to adapt
-the sizes/offsets/window to your topology, then open a PR with the diff and
-before/after logs. See [`CONTRIBUTING.md`](CONTRIBUTING.md) and
-[`CHANGELOG.md`](CHANGELOG.md).
+plus your logs (`dmesg`, `lspci -tv`, `/proc/iomem`, `mode=0` probe) to adapt it,
+then open a PR with the diff and before/after logs. `make test` runs the packer
+and the scripts off hardware, which is where an address-arithmetic bug belongs.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CHANGELOG.md`](CHANGELOG.md).
 
 ## License
 

@@ -1,10 +1,24 @@
 # Tested configuration
 
-Validated on 2026-10-30. This is one machine's working example, not a standard:
-your bus numbers, addresses, free space, kernel, flags and BIOS layout will
-differ.
+Two machines. The values below are what those boxes do, not a standard: your bus
+numbers, addresses, free space, kernel, flags and BIOS layout will differ.
 
-## Hardware
+| | Config A | Config B |
+|---|---|---|
+| Cards | 3x CMP 170HX | 2x A100 + 1x CMP 170HX |
+| Mode at boot | `mode=1 commit=1` | `mode=5 commit=1` |
+| Top window | `0x1000000000-0x6fffffffff` (384 GiB, fixed start) | `0x1ffe000000-0x7fffffffff` (384 GiB + 32 MiB, packed) |
+| Verified | cold boot + CUDA P2P all pairs | cold boot + CUDA P2P all pairs |
+
+Both were validated with 0.1.x. Config A runs the `mode=1` path, which the
+refactor left untouched. Config B runs `mode=5`, whose 0.1.x form placed the
+BARs from a hand-written address table; the packer added in 0.2.0 reproduces
+that exact layout for that tree ([`tests/test_plan.c`](../tests/test_plan.c)'s
+`test_prod_box_constrained` is that tree, with the real reserved ranges). The
+refactored module has been compiled and probed (`mode=0`) on that box, not
+committed from - see the note at the bottom.
+
+## Hardware (Config A)
 
 | Item | Value |
 |---|---|
@@ -14,6 +28,8 @@ differ.
 | GPU BDFs | `05:00.0`, `06:00.0`, `09:00.0` |
 
 ## Software
+
+Same for both boxes unless noted.
 
 | Item | Value |
 |---|---|
@@ -40,13 +56,19 @@ RegistryDwords: "RmForceEnableGen2=1;RMPcieLinkSpeed=0x1;RMForceStaticBar1=1;RMP
 options nvidia NVreg_RegistryDwords="RmForceEnableGen2=1;RMPcieLinkSpeed=0x1;RMForceStaticBar1=1;RMPcieP2PType=1"
 ```
 
-`/etc/modprobe.d/cmp-rebar-shim.conf`:
+`/etc/modprobe.d/cmp-rebar-shim.conf`, Config A:
 
 ```ini
 options cmp_rebar_shim mode=1 commit=1
 ```
 
-## Window layout
+Config B:
+
+```ini
+options cmp_rebar_shim mode=5 commit=1 peer_devices=20b5 bar1_gib=64 peer_bar1_gib=128
+```
+
+## Window layout (Config A, `mode=1`)
 
 Root prefetchable window: `0xe40000000-0x7fffffffff`. The iGPU aperture
 `0x7fd0000000-0x7fe01fffff` is already occupied.
@@ -71,7 +93,39 @@ Final BARs:
 Flags: `0x14220c` (`MEM | PREFETCH | MEM_64 | SIZEALIGN`, plus the resource
 flags set by the PCI core).
 
-## Boot log (trimmed)
+## Hardware (Config B)
+
+| Item | Value |
+|---|---|
+| Cards | 2x NVIDIA A100 80GB (`10de:20b5`) + 1x NVIDIA CMP 170HX (`10de:20c2`) |
+| PCIe switch | Broadcom PEX880xx, same tree as Config A |
+| Root port | AMD `00:01.1` (AMD Renoir/Cezanne host bridge) |
+| GPU BDFs | `05:00.0`, `06:00.0` (A100), `09:00.0` (CMP) |
+| BAR1 requested | 128 GiB / 128 GiB / 64 GiB (`peer_bar1_gib=128 bar1_gib=64`) |
+| ReBAR capability | 12 sizes on the A100s, 11 on the CMP (`mask 0x1ffc0`) |
+
+## Layout (Config B, `mode=5`)
+
+Root prefetchable window `0xe20000000-0x7fffffffff` - the host bridge gets
+roughly 56 GiB to 1 TiB, with the iGPU aperture below it and a sibling root
+port's own window (`0x1000000000-0x1fffffffff`) inside it. Four ranges are
+recorded as keep-out constraints from the probe log, including that sibling
+window and the firmware's 32-bit prefetchable window at `0x9c000000`; the
+switch port `02:04.0` is deliberately not in the tree, so its window is folded
+into bus 02's rather than recomputed.
+
+| Device | BAR1 | BAR3 |
+|---|---|---|
+| `05:00.0` (A100) | `0x2000000000-0x3fffffffff` | `0x1ffe000000-0x1fffffffff` |
+| `06:00.0` (A100) | `0x4000000000-0x5fffffffff` | `0x6000000000-0x6001ffffff` |
+| `09:00.0` (CMP) | `0x7000000000-0x7fffffffff` | `0x6ffe000000-0x6fffffffff` |
+
+Top window `0x1ffe000000-0x7fffffffff` = 384 GiB + 32 MiB, where laying BAR3
+out end to end would need 640 GiB; the BARs themselves are 320 GiB + 96 MiB.
+Every BAR1 is aligned to its own size, and each BAR3 sits in the gap its own
+BAR1 leaves - that difference is what made this box possible at all.
+
+## Boot log (Config A, trimmed)
 
 ```text
 [    5.234229] cmp_rebar_shim: loading out-of-tree module taints kernel.
@@ -102,7 +156,7 @@ Note the **order**: shim at ~5 s, NVIDIA at ~14 s. The early GPU2 booter retries
 are normal; the final `normal BooterLoad status=0x0` and `RmInitAdapter`
 completion are what matter.
 
-## P2P transfer result
+## P2P transfer result (Config A)
 
 `python3 tools/p2p_test.py`:
 
@@ -128,8 +182,15 @@ RESULT: PASS
 `nvidia-smi topo -m` reports `PIX` between GPU0/GPU1 and `PXB` between GPU0/1 and
 GPU2.
 
+Config B was checked the same way: 3 CUDA devices (2x A100 80GB + 1x CMP 170HX),
+`tools/p2p_test.py` passes all six ordered pairs.
+
 ## Notes
 
+- What is *not* hardware-tested: the 0.2.0 module code. The packer reproduces
+  Config B's validated addresses and `make test` checks that, but the refactor
+  has only been compiled and probed (`mode=0`) on the box, never committed from.
+  `mode=1` on Config A is the released, boot-validated path.
 - The driver logs `CMP BAR1: keeping stock size ... set NVreg_EnableResizableBar=1
   to resize` even with `EnableResizableBar: 1`; with `RMForceStaticBar1=1` it
   keeps the shim's 64 GiB static window. The `final size = 65536 MB` line is

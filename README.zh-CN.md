@@ -4,6 +4,11 @@
 的 PCIe 预取窗口，给每张卡 **64 GiB BAR1 + 32 MiB BAR3**——只需 initramfs 里一个
 模块，不 patch 内核、不做自制内核镜像。
 
+窗口是**压缩排布**的，不是简单堆叠：BAR3 放进 BAR1 本来就空出来的对齐间隙，固件
+已经给别人了的地址段绕着走，孔径实在不同意时就把 BAR1 沿卡自己支持的尺寸往下退。
+有哪些卡、几张、挂在哪儿，全部在加载时探明，所以同一个模块既用于 3x CMP 170HX，
+也用于 2x A100 + 1x CMP 170HX 的混插树。
+
 实验性项目，会改 PCI 桥窗口和厂商 GPU 寄存器，先看[安全说明](#安全与限制)。
 AI 协助编写，真实硬件实测通过（见 [`docs/TESTED-CONFIG.md`](docs/TESTED-CONFIG.md)）。
 仓库里的地址、总线号、大小、参数都来自一台实测机器，是**示例不是标准**。与
@@ -29,8 +34,8 @@ BAR 的驱动都会在 probe 卡死：
 打出 `NVRM: CMP BAR1: final size = 65536 MB`，P2P 用真实 64 MiB `cuMemcpyPeer`
 全方向验证通过（[`tools/p2p_test.py`](tools/p2p_test.py)）。
 
-shim **不做**：解锁显存、实现 BAR1-P2P（都归 cmpunlocker），也不是通用 ReBAR
-工具——窗口大小和 PCFG 偏移只针对 CMP 170HX 和该交换树。
+shim **不做**：解锁显存、实现 BAR1-P2P（都归 cmpunlocker）；也不管 32 位 BAR 和
+非预取窗口——PCFG 寄存器偏移是按 CMP 170HX（TU102）实测的，换卡要先核实。
 
 ## 安装（配合 cmpunlocker `--p2p`）
 
@@ -45,8 +50,9 @@ sudo ./install.sh --p2p --profile=8gb --no-passthrough --no-iommu
 
 # 2. 再装本 shim
 cd cmp-rebar-shim
-make
-sudo ./scripts/install.sh
+make && make test                 # 模块本体，外加离线验证地址排布器
+sudo ./scripts/install.sh --mode=1   # 已发布路径（Config A 实测启动用的就是它）
+sudo ./scripts/install.sh --mode=5   # 或者用排布器：混插卡，或孔径放不下固定窗口
 
 # 3. 冷重启（断电再上电）
 # 4. 验证
@@ -54,9 +60,15 @@ sudo ./scripts/verify.sh
 ```
 
 第 2 步会：把 `.ko` 装到 `/lib/modules/$(uname -r)/extra/`，写
-`/etc/modprobe.d/` 的 `options cmp_rebar_shim mode=1 commit=1`，把模块追加到
-`/etc/initramfs-tools/modules`，再 `depmod` + `update-initramfs`。手动与 dracut
-等价命令见 [`docs/INSTALL.md`](docs/INSTALL.md)。
+`/etc/modprobe.d/` 的 `options cmp_rebar_shim mode=N commit=1`，把模块追加到
+`/etc/initramfs-tools/modules`，再 `depmod` + `update-initramfs`。`--mode=1`
+是已发布的行为（ReBAR 放大 BAR1，再由 PCI 核心在固定 64 GiB 顶层窗口里自己放置），
+3x CMP 那台机器冷启动实测用的就是它。`--mode=5` 是排布器：2x A100 + 1x CMP 那台
+机器启动的正是这套布局（由同一算法排布），但重构后的提交路径本身是新的——先用
+`mode=0` 探一遍。`--opt KEY=VALUE` 追加任意模块参数、可重复，并会拿 `.ko` 的参数表
+校验，写错参数名不会让你重启进不去。参数全表见
+[`etc/cmp-rebar-shim.conf`](etc/cmp-rebar-shim.conf)，手动与 dracut 等价命令见
+[`docs/INSTALL.md`](docs/INSTALL.md)。
 
 若先装了 shim、后装 cmpunlocker，请在其之后重跑 `sudo ./scripts/install.sh`。若
 NVIDIA 已以 64 MiB BAR1 加载，靠 initramfs 在**下次**启动让 shim 先跑，而不是往
@@ -65,24 +77,33 @@ NVIDIA 已以 64 MiB BAR1 加载，靠 initramfs 在**下次**启动让 shim 先
 ## 先试（不写硬件）
 
 ```bash
-make
+make                                # 模块本体，针对当前内核
+make test                           # 排布器和脚本，不需要硬件也不需要 root
 
-sudo insmod ./cmp_rebar_shim.ko mode=0   # probe：GPU、BAR、ReBAR 能力、桥窗口
-sudo insmod ./cmp_rebar_shim.ko mode=2   # 资源测试：384 GiB 窗口放得下吗（纯内存）
-sudo insmod ./cmp_rebar_shim.ko mode=1   # dry-run：每座桥的计划 + 根窗口容纳检查
+sudo insmod ./cmp_rebar_shim.ko mode=0    # probe，并打出 mode=5 会写入的布局
 dmesg | tail -80
 sudo rmmod cmp_rebar_shim
 ```
 
-dry-run 重点看 `root window`、`top needs`（实测 3 卡为 384 GiB）、
-`top allocation test: ret=0`、每卡 `-> 64G/32M`。计划不对就别装，见
-[`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md)。
+`mode=0` 什么都不改，也是看一台陌生机器的正确方式。决定要不要继续的几行：
+
+```text
+cmp_rebar_shim: 3 target(s), 9 bridge window(s), host bridge window 0xe20000000-0x7fffffffff, usable 0xe20000000-0x7fffffffff
+cmp_rebar_shim: keep 0x1000000000-0x1fffffffff out of the BARs (PCI Bus 0000:00:01.2, window none)
+cmp_rebar_shim: packed top window 0x1ffe000000-0x7fffffffff (393248 MiB); BAR1 then BAR3 would need 655360 MiB, the BARs themselves are 327776 MiB
+cmp_rebar_shim: 0000:05:00.0 BAR1 0x2000000000+131072 MiB BAR3 0x1ffe000000+32 MiB
+```
+
+第三行就是全部理由：同样三张卡，排布后只需 384 GiB 窗口，顺序堆叠要 640 GiB。
+`0 target(s)` 表示 PCI ID 一个都没匹配上（看 `cmp_devices`/`peer_devices`），
+`no layout fits ...` 表示孔径不答应（见
+[`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md)）。
 
 仅当 NVIDIA 未加载时可手动 commit：
 
 ```bash
 sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia 2>/dev/null || true
-sudo insmod ./cmp_rebar_shim.ko mode=1 commit=1   # 应见 "REBAR ctrl now ..." 和 64G BAR
+sudo insmod ./cmp_rebar_shim.ko mode=5 commit=1   # 应见 "REBAR ctrl now ..." 和大 BAR
 sudo modprobe nvidia && sudo modprobe nvidia-uvm
 ```
 
@@ -102,20 +123,38 @@ python3 tools/p2p_test.py           # 真实 CUDA P2P 拷贝
 
 ## 工作原理
 
-`mode=1 commit=1` 时，在 root 挂载和 NVIDIA probe 之前，shim：
+`mode=5 commit=1` 时，在 root 挂载和 NVIDIA probe 之前，shim：
 
-1. 找到 CMP 卡（`10de:20c2` / `10de:2082`），向上走到交换机顶部桥；
-2. 计算每座桥需要的预取窗口（每卡 64 GiB + 32 MiB），检查固定 384 GiB 顶层窗口
-   （起始 64 GiB）能放进根预取窗口；
-3. 每张卡：强制 D0、等 PCFG 就绪、经 BAR0 MMIO 解锁 ReBAR（`CYA=0x30`、
-   `BAR1_CONFIG=0x8000000a`、size 16），把 BAR1/BAR3 改成 64 GiB / 32 MiB；
-4. 释放旧子窗口、写入新桥尺寸、插入顶层窗口、`pci_bus_assign_resources()`、写桥
-   寄存器、恢复 memory decode。
+1. 按 `cmp_devices` / `peer_devices` / `peer_class` 找到目标卡，每张都向上走到
+   主机桥，按指针记录桥链——总线号只出现在日志里，不参与任何判断；
+2. 读每张卡的 ReBAR 能力，卡给出的尺寸才是 shim 能用的尺寸；
+3. 把固件留下的现状变成约束：另一个根端口占有的地址段、我们没有重排的交换口的
+   窗口、我们没有搬走的设备的预取 BAR；
+4. 用 `shim_plan.h` 排布：BAR3 放到它的 BAR1 下面，BAR1 从大到小排，在实际空闲的
+   地址段里首次适配，放不下就沿卡支持的尺寸往下退；
+5. 拿真实的资源树复核一遍这个答案，然后每张卡强制 D0、经 BAR0 MMIO 解锁 ReBAR
+   （`CYA=0x30`、`BAR1_CONFIG=0x8000000a`）、改 BAR1/BAR3、写桥寄存器并回读校验；
+   中途失败会 `restore_windows()` 把旧窗口放回去。
 
-只动预取窗口和 CMP 设备，不改内核、发行版预编译模块和 NVIDIA 驱动。细节见
+`mode=1` 是已发布的行为：通过 ReBAR 放大 BAR1，把尺寸交给 `pci_bus_assign_resources()`，
+由 PCI 核心在一个固定 64 GiB 起点的顶层窗口里自己放置。保留它是为了让已经在跑的
+配置继续一样地跑，这条路径不使用排布器。
+
+只动预取窗口和被告知的卡，不改内核、发行版预编译模块和 NVIDIA 驱动。细节见
 [`docs/HOW-IT-WORKS.md`](docs/HOW-IT-WORKS.md)。
 
-## 布局（实测树）
+## 排布省下多少
+
+| 卡 | BAR1 + BAR3 顺序堆叠 | 排布后 |
+|---|---:|---:|
+| 3x CMP 170HX，64 GiB BAR1 | 384 GiB | 256 GiB + 32 MiB |
+| 2x A100 + 1x CMP 170HX，128/128/64 GiB BAR1 | 640 GiB | 384 GiB + 32 MiB |
+
+两行都来自单元测试（`make test`），用的就是本项目实测过的两棵树。第二行真实的
+需求只有 320 GiB + 96 MiB；把 BAR3 接到 BAR1 后面，等于让地址空间多付三次对齐
+台阶，而消费级主机桥恰恰没有。
+
+## 布局（实测树，`mode=1`）
 
 根预取窗口 `0xe40000000-0x7fffffffff`；shim 使用顶层窗口
 `0x1000000000-0x6fffffffff`（384 GiB），位于 iGPU 孔径
@@ -141,35 +180,55 @@ python3 tools/p2p_test.py           # 真实 CUDA P2P 拷贝
 `amd_iommu=on iommu=pt pcie_aspm=off`。完整配置与日志见
 [`docs/TESTED-CONFIG.md`](docs/TESTED-CONFIG.md)。
 
+## 布局（混插树，`mode=5`）
+
+同一个 PEX88096 下挂 2x A100（`10de:20b5`，128 GiB BAR1）+ 1x CMP 170HX
+（`10de:20c2`，64 GiB），主机桥窗口 `0xe20000000-0x7fffffffff`：
+
+| 设备 | BAR1 | BAR3 |
+|---|---|---|
+| `05:00.0`（A100） | `0x2000000000-0x3fffffffff` | `0x1ffe000000-0x1fffffffff` |
+| `06:00.0`（A100） | `0x4000000000-0x5fffffffff` | `0x6000000000-0x6001ffffff` |
+| `09:00.0`（CMP） | `0x7000000000-0x7fffffffff` | `0x6ffe000000-0x6fffffffff` |
+
+每个 BAR1 都按自身大小对齐，每个 BAR3 都落在它的 BAR1 留下的间隙里，顶层窗口就是
+这六段真正需要的 384 GiB + 32 MiB。注意 `bar1_gib=64 peer_bar1_gib=128`：peer 卡
+另有一套尺寸。
+
 ## 安全与限制
 
 - 会改桥窗口和 GPU BAR；拓扑不符、顶层窗口被占、PCFG 偏移不对都可能卡死到冷
   重启。先在非生产机测试，并留恢复路径（GRUB 里旧内核、live USB，或能从
   initramfs 移除 shim）。
-- commit 前先跑 dry-run（`mode=1`）和资源测试（`mode=2`）。
-- 写死的假设：每卡 64 GiB BAR1 + 32 MiB BAR3、64 GiB 起点的固定 384 GiB 顶层窗口
-  （根窗口必须含它）、CMP 170HX（TU102）的 PCFG 偏移。别的硬件需改。
+- 任何一台机器 commit 之前都先跑 `mode=0`。
+- 仍然依赖具体硬件：CMP 170HX（TU102）的 PCFG 偏移，以及卡要实现 ReBAR。
+  32 位 BAR 与非预取窗口不在范围内；`mode=1` 保留它固定的 64 GiB 起点。
+- 只支持一个主机桥：目标卡在两个根端口下会直接拒绝，而不是硬撑。
 - 无 DKMS，内核升级后要重编。实测用 `initramfs-tools`。
 
 ## 仓库结构
 
 ```text
-cmp_rebar_shim.c       模块源码
-Makefile               kbuild 封装
-scripts/install.sh     安装模块 + modprobe + initramfs
+cmp_rebar_shim.c       模块：探树、收集约束、写硬件
+shim_plan.h            排布器：纯地址算术，不碰内核也不碰 PCI
+tests/test_plan.c      排布器单元测试（主机 gcc，`make test`）
+tests/test_scripts.sh  用目录搭出一台机器来考 verify.sh
+Makefile               kbuild 封装；`make test`、`make check`
+scripts/shim-common.sh 各检查脚本共用的 sysfs/dmesg/modprobe 读取
+scripts/install.sh     安装模块 + modprobe 参数 + initramfs
 scripts/uninstall.sh   卸载以上
 scripts/check_boot_logs.sh  只读启动日志诊断
-scripts/verify.sh      BAR 检查 + CUDA P2P 传输测试
+scripts/verify.sh      拿 BAR 对照日志里的计划 + CUDA P2P 传输测试
 tools/p2p_test.py      CUDA P2P 测试（ctypes，无需 nvcc）
 docs/                  安装、顺序、原理、验证、排错
-etc/                   示例配置
+etc/                   模块参数全表说明
 ```
 
 ## 贡献
 
 本项目由 AI 协助。若在你机器上跑不通，把本仓库连同你的日志（`dmesg`、`lspci -tv`、
-`/proc/iomem`、`mode=1` dry-run 输出）交给 AI，让它按你的拓扑改窗口大小、寄存器偏移
-和顶层窗口位置，再把改动和前后日志开 PR 提回来。详见
+`/proc/iomem`、`mode=0` probe 输出）交给 AI 让它按你的拓扑改，再把改动和前后日志开
+PR 提回来。地址算术的错应当落在 `make test` 里——它在没有硬件的机器上就能跑。详见
 [`CONTRIBUTING.md`](CONTRIBUTING.md)、[`CHANGELOG.md`](CHANGELOG.md)。
 
 ## 许可

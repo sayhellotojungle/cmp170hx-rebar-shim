@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.2.0 - unreleased
+
+Merges the code that had been running on the second (mixed A100 + CMP) machine
+since 2026-11-04, then rewrites what it does with the addresses.
+
+- Discovery: targets are matched by `cmp_devices` / `peer_devices` /
+  `peer_class` (NVIDIA 3D controllers whose BAR1 is already 1 GiB or larger),
+  the bridge tree is recorded by `pci_dev` pointer, and every decision is
+  derived from BAR sizes and the cards' own ReBAR capabilities. The bus numbers
+  of the tested machine are gone from the logic; bus `01`/`02`/`03`/`04`/`07`/
+  `08` were previously hard-coded, and the device IDs were fixed at three.
+  Targets under two host bridges are refused rather than half handled.
+- `mode=5` now *packs* rather than stacking. BAR3 goes below its BAR1, into the
+  alignment gap BAR1 leaves anyway, so a pair costs one alignment step instead
+  of two: 384 GiB + 32 MiB of window on the mixed tree, where end-to-end
+  placement needs 640 GiB - more than that box's root prefetchable window has.
+  When the aperture still disagrees, BAR1 walks down the sizes the card itself
+  advertises, largest card first.
+- Layout arithmetic moved to [`shim_plan.h`](shim_plan.h): no kernel headers,
+  no `pci_dev`, no I/O, positive error codes. It is checked off hardware by
+  [`tests/test_plan.c`](../tests/test_plan.c) (`make test`), including both
+  validated trees, the fragmented production aperture, and the cases that must
+  return no plan.
+- What the firmware left behind becomes constraints: another owner's range
+  routes the BARs around it, a switch port we do not reprogram keeps its window
+  covered by the window at *its own* bus (folding it into the top window alone
+  validated and still broke the device below), and a range outside the usable
+  aperture is dropped instead of demanded - a 32-bit prefetch window at
+  `0x9c000000` beside a 56 GiB aperture was turning a workable box into
+  `ENOSPC`.
+- Ranges no window may cover now split the candidate space into blocks, so
+  first fit cannot straddle a sibling root port's window and make the window in
+  front of it decode somebody else's addresses.
+- The planned layout is re-derived and checked against the live resource tree
+  before any register is touched, and a failure after the windows come down
+  calls `restore_windows()` instead of leaving a subtree that decodes nothing.
+- `mode=0` prints the full plan `mode=5` would write, including what end-to-end
+  placement would have cost, so a new machine can be assessed without writing
+  anything. On no plan it logs each card's size ladder, what the BARs weigh at
+  the bottom of every ladder, and the widest block the reserved ranges leave.
+- New parameters: `bar1_gib`, `peer_bar1_gib`, `bar3_mib`, `top_start`,
+  `top_end`, `fit_auto`, `rebar_ctrl_off`, `pcfg_offset`, `pcfg_len`,
+  `read_mmio`. `scripts/install.sh --mode=N --opt KEY=VALUE` passes them, with
+  the names validated against the `.ko`.
+- `mode=1` (the released behaviour: ReBAR resize plus the PCI core's allocator
+  and the fixed 64 GiB top window) is deliberately unchanged, so the
+  configuration that has been running keeps running.
+- Scripts: `verify.sh` checks the BARs and bridge windows against the plan the
+  module logged and the parameters it was given, for however many targets there
+  are, instead of against hard-coded addresses; `check_boot_logs.sh` is mode-
+  aware; shared sysfs/dmesg/modprobe readers in `scripts/shim-common.sh` with
+  file overrides so [`tests/test_scripts.sh`](../tests/test_scripts.sh) can test
+  them against a machine made of directories (33 checks, incl. that each failure
+  mode reports the message that names it). `etc/cmp-rebar-shim.conf` documents
+  every parameter.
+- Docs: the packing arithmetic, the two validated configurations, what each
+  mode does, and how to read a `no layout fits`.
+
 ## 0.1.2 - 2026-10-30
 
 - Docs: point at a `--p2p`-capable cmpunlocker - recommend

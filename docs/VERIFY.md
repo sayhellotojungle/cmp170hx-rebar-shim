@@ -1,7 +1,8 @@
 # Verify
 
 Addresses below are from the tested machine and will differ. What must hold on
-yours: BAR1 = 64 GiB, BAR3 = 32 MiB, the shim runs before NVIDIA, P2P copies pass.
+yours: every target's BAR1/BAR3 at the size the module was told and at the address
+the module planned, the shim runs before NVIDIA, P2P copies pass.
 
 ## One-shot
 
@@ -9,8 +10,39 @@ yours: BAR1 = 64 GiB, BAR3 = 32 MiB, the shim runs before NVIDIA, P2P copies pas
 sudo ./scripts/verify.sh
 ```
 
-Checks the shim is loaded, every CMP's BAR1/BAR3 size, the NVIDIA params, then runs
-the CUDA P2P test. Exit 0 = all pass.
+Exit 0 = every section passed. It reads the module's own state rather than anything
+hard-coded, so the same script works on a box of three CMPs, a box of two A100s and
+a CMP, and a box where you changed the sizes with a parameter.
+
+| Section | What it asks |
+|---|---|
+| `== shim module ==` | the module is loaded, and what it was told: `mode`, `commit`, `fit_auto`, `force`, the ID lists, `bar1_gib` / `peer_bar1_gib` / `bar3_mib` |
+| `== target BARs ==` | every device those lists match, its BAR1/BAR3 size against the parameters and its address against the plan the module logged at load; prints `N target BAR pair(s) checked, M against the logged plan` |
+| `== prefetchable windows ==` | the planned top window from the log, then every bridge prefetchable window `lspci -vv` reports: each must be inside the plan or clear of it (one that straddles it splits the aperture) |
+| `== NVIDIA parameters ==` | `RMForceStaticBar1=1` and `RMPcieP2PType=1` in `/proc/driver/nvidia/params`; a driver that is not loaded yet is not a failure |
+| `== CUDA P2P transfer ==` | runs `tools/p2p_test.py`; set `CMP_REBAR_SKIP_P2P=1` to leave it out |
+
+A BAR that is the size the module asked for but not at the address it planned means
+the config write did not take - the card or something above it overwrote it, usually
+the NVIDIA driver resizing on its own.
+
+## Off hardware
+
+The paths the checks read can be pointed at files, which is how
+[`tests/test_scripts.sh`](../tests/test_scripts.sh) tests the script against a
+machine made of directories, and how you can replay someone else's boot:
+
+```bash
+CMP_REBAR_SYSFS_DEVS=/tmp/box/dev \
+CMP_REBAR_PARAMS=/tmp/box/params \
+CMP_REBAR_DMESG=/tmp/box/dmesg \
+CMP_REBAR_NVIDIA_PARAMS=/tmp/box/nvidia_params \
+CMP_REBAR_LSPCI=/tmp/box/lspci \
+CMP_REBAR_SKIP_P2P=1 \
+    sudo -E ./scripts/verify.sh
+```
+
+`make test` runs that suite plus the packer's own unit tests.
 
 ## Log-only (no nvidia-smi)
 
@@ -18,18 +50,22 @@ the CUDA P2P test. Exit 0 = all pass.
 sudo ./scripts/check_boot_logs.sh
 ```
 
-Healthy: all `cmp_rebar_shim` lines appear **before** `NVRM`, ending in
+Shows the mode the shim booted with, its target list, the plan it logged, the
+`cmp_rebar_shim` lines against the `NVRM` lines, and the driver parameters. Healthy:
+all `cmp_rebar_shim` lines appear **before** `NVRM`, ending in
 `NVRM: CMP BAR1: final size = 65536 MB`, with no `RmInitAdapter failed`. Early GSP
 booter retries (`status=0xffff`) are fine as long as the final `normal BooterLoad
 status=0x0` and `RmInitAdapter` completion appear.
 
-## BARs
+## BARs by hand
 
-`verify.sh` detects CMP devices by PCI ID. Manual (line 2 = BAR1 = 64 GiB, line 4 =
-BAR3 = 32 MiB):
+`verify.sh` decides what to look at from the module's parameters, not from a device
+table. Manual (line 2 = BAR1, line 4 = BAR3; a BAR the card does not have reads as
+three zeros):
 
 ```bash
-sed -n '1,4p' /sys/bus/pci/devices/0000:05:00.0/resource
+sed -n '1,6p' /sys/bus/pci/devices/0000:05:00.0/resource
+sudo dmesg | grep 'cmp_rebar_shim.*BAR1 0x'      # the plan it wrote
 ```
 
 ## NVIDIA params

@@ -58,7 +58,9 @@ enables the P2P path.
 # 1. cmpunlocker --p2p
 cd /path/to/cmpunlocker && sudo ./install.sh --p2p --profile=8gb --no-passthrough --no-iommu
 # 2. this shim
-cd /path/to/cmp-rebar-shim && make && sudo ./scripts/install.sh
+cd /path/to/cmp-rebar-shim && make && sudo make test && sudo ./scripts/install.sh --mode=1
+# (or --mode=5 to pack the addresses: peer cards, or an aperture too tight for
+#  the fixed top window - read docs/INSTALL.md and the mode=0 probe first)
 # 3. cold reboot (power cycle), then:
 sudo ./scripts/check_boot_logs.sh && sudo ./scripts/verify.sh
 ```
@@ -88,8 +90,8 @@ grep -E 'EnableResizableBar|RegistryDwords' /proc/driver/nvidia/params
 The shim must run before `nvidia.ko`. If NVIDIA is already up on a 64 MiB BAR1, don't
 loop `nvidia-smi` (it can hang in D) - install the shim for the next boot and cold
 reboot. For a one-off: unload NVIDIA (`nvidia_uvm nvidia_drm nvidia_modeset nvidia`),
-`insmod ./cmp_rebar_shim.ko mode=1 commit=1`, confirm 64 GiB BARs in `dmesg`, then
-`modprobe nvidia`. If the shim fails, do not load NVIDIA.
+`insmod ./cmp_rebar_shim.ko mode=N commit=1` with the mode you installed, confirm the
+BAR sizes in `dmesg`, then `modprobe nvidia`. If the shim fails, do not load NVIDIA.
 
 ## Verify
 
