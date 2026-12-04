@@ -85,10 +85,17 @@ since 2026-11-04, then rewrites what it does with the addresses.
 - `scripts/install.sh` fixes found by installing on the second machine, where
   they were invisible from a development box: kmod 30 has no `modinfo -P`, and
   the `-F parm` fallback was parsing *descriptions* as parameter names, so the
-  validation refused a legitimate `--opt bar1_gib=64` on that box; and the
-  initramfs check read the image the moment `update-initramfs` had returned,
-  while it was still being put into place, and reported a module that was
-  certainly in there.
+  validation refused a legitimate `--opt bar1_gib=64` on that box. The initramfs
+  self-check then reported `module not found` for an image that certainly
+  contained it: it piped `lsinitramfs` into `grep -q`, `grep -q` left as soon as
+  it matched, the lister died of SIGPIPE with 141, and `set -o pipefail` passed
+  that death through as the result of the search - so the check could only ever
+  fail on a correctly installed box. It reads the listing into a variable and
+  matches it without a pipe now, keeps "could not read the image" separate from
+  "the module is not in it", waits for the file to stop changing rather than
+  guessing at how long `update-initramfs` takes, and lives in
+  `scripts/shim-common.sh` so that `tests/test_scripts.sh` can drive all three
+  answers with a stubbed `lsinitramfs`.
 - `mode=1` (the released behaviour: ReBAR resize plus the PCI core's allocator
   and the fixed 64 GiB top window) is deliberately unchanged, so the
   configuration that has been running keeps running.
@@ -97,7 +104,7 @@ since 2026-11-04, then rewrites what it does with the addresses.
   are, instead of against hard-coded addresses; `check_boot_logs.sh` is mode-
   aware; shared sysfs/dmesg/modprobe readers in `scripts/shim-common.sh` with
   file overrides so [`tests/test_scripts.sh`](../tests/test_scripts.sh) can test
-  them against a machine made of directories (45 checks at 0.2.0, incl. that each failure
+  them against a machine made of directories (53 checks at 0.2.0, incl. that each failure
   mode reports the message that names it). `etc/cmp-rebar-shim.conf` documents
   every parameter.
 - Docs: the packing arithmetic, the two validated configurations, what each

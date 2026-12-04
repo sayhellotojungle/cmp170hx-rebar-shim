@@ -397,6 +397,65 @@ PATH="$T/bin:$PATH" bash "$T/scripts/install.sh" --dry-run --mode=5 \
     --opt nosuchparam=1 --no-initramfs > "$T/kmod30bad" 2>&1
 CHECK 2 "$?" "install.sh --opt, modinfo without -P" "still refuses a parameter nobody has"
 
+# The initramfs self-check, which lives in shim-common.sh so that it can be run
+# at all: install.sh reaches it only after a real update-initramfs, and a test
+# must not rebuild anybody's initrd to check a message.
+#
+# It used to be `lsinitramfs "$img" | grep -q cmp_rebar_shim.ko`, and grep -q
+# walks out the moment it matches: lsinitramfs was then killed by SIGPIPE and
+# exited 141, install.sh runs under `set -o pipefail`, and the status the check
+# read was that death rather than the search. The image that really did contain
+# the module was the one reported as missing it. So the stub below puts the
+# module line near the end with lines after it, which is what the real listing
+# does and the only arrangement that reproduces it.
+mkdir -p "$T/lsi" "$T/bin"
+: > "$T/lsi/initrd.img-test"
+for name in present absent broken; do
+    cat > "$T/bin/lsi_$name" <<EOF
+#!/usr/bin/env bash
+EOF
+done
+cat >> "$T/bin/lsi_present" <<'EOF'
+i=0; while [ "$i" -lt 2300 ]; do echo "usr/lib/modules/6.18.18.c1107-trim/kernel/drivers/other/stuff_$i.ko"; i=$((i + 1)); done
+echo 'usr/lib/modules/6.18.18.c1107-trim/extra/cmp_rebar_shim.ko'
+i=0; while [ "$i" -lt 500 ]; do echo "usr/lib/modules/6.18.18.c1107-trim/kernel/drivers/more/other_$i.ko"; i=$((i + 1)); done
+exit 0
+EOF
+cat >> "$T/bin/lsi_absent" <<'EOF'
+i=0; while [ "$i" -lt 2000 ]; do echo "usr/lib/modules/6.18.18.c1107-trim/kernel/drivers/other/stuff_$i.ko"; i=$((i + 1)); done
+exit 0
+EOF
+cat >> "$T/bin/lsi_broken" <<'EOF'
+echo 'uncompress failed' >&2
+exit 3
+EOF
+chmod +x "$T/bin/lsi_present" "$T/bin/lsi_absent" "$T/bin/lsi_broken"
+
+run_lsi_check() {
+    ( export LSINITRAMFS="$T/bin/lsi_$1"
+      . "$REPO/scripts/shim-common.sh"
+      shim_check_initramfs "$T/lsi/initrd.img-test" 2>&1 )
+}
+
+out="$(run_lsi_check present)"; got=$?
+CHECK 0 "$got" "initramfs check" "says OK for an image that has the module"
+grep -q 'cmp_rebar_shim.ko present' <<<"$out"
+CHECK 0 "$?" "initramfs check" "the OK message, and not: $out"
+out="$(run_lsi_check absent)"; got=$?
+CHECK 1 "$got" "initramfs check" "says not found for an image without it"
+grep -q 'module not found' <<<"$out"
+CHECK 0 "$?" "initramfs check" "the not-found message, and not: $out"
+out="$(run_lsi_check broken)"; got=$?
+CHECK 2 "$got" "initramfs check" "a separate answer for an image it cannot read"
+grep -q 'could not read' <<<"$out"
+CHECK 0 "$?" "initramfs check" "the cannot-read message, and not: $out"
+out="$( ( export LSINITRAMFS="$T/bin/lsi_present"
+          . "$REPO/scripts/shim-common.sh"
+          shim_check_initramfs "$T/lsi/no-such-image" 2>&1 ) )"
+CHECK 1 "$?" "initramfs check" "a missing image is said to be missing"
+grep -q 'does not exist' <<<"$out"
+CHECK 0 "$?" "initramfs check" "the missing-image message, and not: $out"
+
 echo
 echo "================================="
 echo "$checks checks, $failures failures"

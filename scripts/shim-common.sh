@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 #
-# Helpers shared by verify.sh and check_boot_logs.sh. Nothing here decides
-# pass or fail; it only turns the module's own state into shell variables, so
-# that the checks never hard-code a card count, a device ID or a bus number.
+# Helpers shared by verify.sh, check_boot_logs.sh and install.sh. Nothing here
+# decides pass or fail on a machine's layout; it only turns the module's own
+# state into shell variables, so that the checks never hard-code a card count, a
+# device ID or a bus number. The one exception is shim_check_initramfs(), the
+# installer's own self-check, which lives here so that its three answers can be
+# tested without a box to install on.
 #
-# The three paths below can be pointed somewhere else for testing: the checks
+# The paths below can be pointed somewhere else for testing: the checks
 # run against a fake sysfs tree in tests/, off any GPU at all.
 #
 PARAMS="${CMP_REBAR_PARAMS:-/sys/module/cmp_rebar_shim/parameters}"
@@ -181,4 +184,64 @@ shim_planned_bar() {
     fi
     [ "$b3sz" -gt 0 ] 2>/dev/null || b3=""
     printf '%s %s %s %s\n' "$b1" "$b1sz" "$b3" "$b3sz"
+}
+
+# The initramfs self-check install.sh runs after update-initramfs. It is here so
+# that tests/test_scripts.sh can drive its answers with a stubbed lsinitramfs and
+# a file that is not in /boot; the installer only ever calls it with the image it
+# has just regenerated. Set LSINITRAMFS to something else to replace the tool.
+#
+# Two ways this was wrong, both learned from the machine rather than from the
+# source. It used to pipe the listing into `grep -q`, and grep -q leaves as soon
+# as it matches: lsinitramfs then died of SIGPIPE, exit 141, and because
+# install.sh runs under `set -o pipefail` the check reported that death as "no
+# match". An image containing the module was therefore the image that failed the
+# check. Hence the variable and the case below - no pipe may close early here.
+#
+# The second: update-initramfs has returned before the image it wrote has
+# finished being put into place, so the file is waited out by size and mtime
+# rather than by a guessed sleep.
+#
+# And "cannot read it" is kept apart from "the module is not in it", because
+# those two have nothing in common as advice.
+shim_check_initramfs() {
+    local img="$1"
+    local lsi="${LSINITRAMFS:-lsinitramfs}"
+    local prev="" now="" listing="" waited=0
+
+    if [ ! -f "$img" ]; then
+        echo "initramfs check: WARNING: $img does not exist; the module will not load at boot" >&2
+        return 1
+    fi
+    while [ "$waited" -lt 10 ]; do
+        now="$(stat -c '%Y %s' "$img" 2>/dev/null)" || now="unreadable"
+        if [ "$now" = "$prev" ]; then
+            break
+        fi
+        if [ -n "$prev" ]; then
+            if [ "$waited" -eq 0 ]; then
+                echo "waiting for $img to settle..."
+            fi
+            sleep 1
+            waited=$((waited + 1))
+        fi
+        prev="$now"
+    done
+
+    # `|| listing=` because install.sh is under `set -e` and an installer that
+    # died halfway through over a self-check would be worse than one that warns.
+    listing="$("$lsi" "$img" 2>/dev/null)" || listing=""
+    if [ -z "$listing" ]; then
+        echo "initramfs check: WARNING: could not read $img with $lsi; check by hand" >&2
+        echo "  $lsi $img | grep cmp_rebar_shim.ko" >&2
+        return 2
+    fi
+    case "$listing" in
+        *cmp_rebar_shim.ko*)
+            echo "initramfs check: OK (cmp_rebar_shim.ko present)"
+            return 0 ;;
+    esac
+    echo "initramfs check: WARNING: module not found in $img" >&2
+    echo "check your bootloader/initramfs configuration" >&2
+    return 1
 }

@@ -61,6 +61,8 @@ fi
 
 KVER="$(uname -r)"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=shim-common.sh
+. "$HERE/scripts/shim-common.sh"		# shim_check_initramfs, at the end
 MOD="$HERE/cmp_rebar_shim.ko"
 DEST="/lib/modules/$KVER/extra/cmp_rebar_shim.ko"
 CONF="/etc/modprobe.d/cmp-rebar-shim.conf"
@@ -217,27 +219,10 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 echo
-if command -v lsinitramfs >/dev/null 2>&1 \
-   && [ -f "/boot/initrd.img-$KVER" ]; then
-    # update-initramfs is still putting the new image into place around the
-    # time it returns: reading it once, immediately, has reported a module that
-    # was certainly in there. Give it a few seconds before accusing somebody's
-    # bootloader, but do not wait forever over something this fast.
-    in_initramfs=""
-    for _ in 1 2 3 4 5; do
-        if lsinitramfs "/boot/initrd.img-$KVER" 2>/dev/null |
-               grep -q 'cmp_rebar_shim\.ko'; then
-            in_initramfs=1
-            break
-        fi
-        sleep 1
-    done
-    if [ -n "$in_initramfs" ]; then
-        echo "initramfs check: OK (cmp_rebar_shim.ko present)"
-    else
-        echo "initramfs check: WARNING: module not found in /boot/initrd.img-$KVER" >&2
-        echo "check your bootloader/initramfs configuration" >&2
-    fi
+if command -v lsinitramfs >/dev/null 2>&1 || [ -n "${LSINITRAMFS:-}" ]; then
+    # Warnings only: never let a self-check decide whether an install that
+    # already happened looks like one that failed.
+    shim_check_initramfs "${INITRD_IMG:-/boot/initrd.img-$KVER}" || true
 fi
 
 if grep -Rqs 'RMPcieP2PType=1' /etc/modprobe.d/; then
