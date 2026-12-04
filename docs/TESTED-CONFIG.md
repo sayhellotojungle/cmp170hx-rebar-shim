@@ -8,15 +8,18 @@ numbers, addresses, free space, kernel, flags and BIOS layout will differ.
 | Cards | 3x CMP 170HX | 2x A100 + 1x CMP 170HX |
 | Mode at boot | `mode=1 commit=1` | `mode=5 commit=1` |
 | Top window | `0x1000000000-0x6fffffffff` (384 GiB, fixed start) | `0x1ffe000000-0x7fffffffff` (384 GiB + 32 MiB, packed) |
-| Verified | cold boot + CUDA P2P all pairs | cold boot + CUDA P2P all pairs |
+| Verified | cold boot + CUDA P2P all pairs | cold boot + CUDA P2P all pairs on 0.1.x; on 0.2.0, cold boot with every register read back against the plan, P2P pending a driver on that box |
 
 Both were validated with 0.1.x. Config A runs the `mode=1` path, which the
 refactor left untouched. Config B runs `mode=5`, whose 0.1.x form placed the
 BARs from a hand-written address table; the packer added in 0.2.0 reproduces
 that exact layout for that tree ([`tests/test_plan.c`](../tests/test_plan.c)'s
-`test_prod_box_constrained` is that tree, with the real reserved ranges). The
-refactored module has been compiled and probed (`mode=0`) on that box, not
-committed from - see the note at the bottom.
+`test_prod_box_constrained` is that tree, with the real reserved ranges), and
+Config B has now booted that packer with `commit=1`: the module wrote the BARs
+and all nine bridge windows, read every one of them back, and `verify.sh` found
+the registers where the plan said they would be - see the committed boot under
+"CUDA P2P" below. What has not been re-run on 0.2.0 is the CUDA test, because
+that box currently has no matching NVIDIA driver (see Notes).
 
 ## Hardware (Config A)
 
@@ -41,7 +44,7 @@ Same for both boxes unless noted.
 | IOMMU | `amd_iommu=on iommu=pt` |
 | Other cmdline | `pcie_aspm=off`, `modprobe.blacklist=pcspkr` (unrelated) |
 | initramfs | `initramfs-tools` |
-| shim version | 0.1.2 (boot logs below captured on 0.1.1; the successful commit path is identical) |
+| shim version | 0.1.2 (the CUDA logs below were captured on 0.1.1; Config B's 0.2.0 committed boot is its own section above, and it is register-verified, not CUDA-verified) |
 
 ## NVIDIA registry dwords
 
@@ -233,12 +236,67 @@ GPU2.
 Config B was checked the same way: 3 CUDA devices (2x A100 80GB + 1x CMP 170HX),
 `tools/p2p_test.py` passes all six ordered pairs.
 
+### Config B, the 0.2.0 packer, committed (cold boot, `mode=5 commit=1`)
+
+The plan the dry run printed is what the hardware ended up holding. Verbatim, in
+the order the module logged it:
+
+```text
+cmp_rebar_shim: 0000:05:00.0: 12 BAR1 size(s), best 131072 MiB, asked for 131072 MiB
+cmp_rebar_shim: 0000:06:00.0: 12 BAR1 size(s), best 131072 MiB, asked for 131072 MiB
+cmp_rebar_shim: 0000:09:00.0: 11 BAR1 size(s), best 65536 MiB,  asked for 65536 MiB
+cmp_rebar_shim: packed top window 0x1ffe000000-0x7fffffffff (393248 MiB); BAR1 then BAR3 would need 655360 MiB, the BARs themselves are 327776 MiB
+cmp_rebar_shim: window 0000:04:00.0 cur 0x2000000000-0x4001ffffff -> 0x1ffe000000-0x3fffffffff
+cmp_rebar_shim: window 0000:04:10.0 cur 0x2000000000-0x4001ffffff -> 0x4000000000-0x6001ffffff
+cmp_rebar_shim: window 0000:08:00.0 cur 0x7ff8000000-0x7ffdffffff -> 0x6ffe000000-0x7fffffffff
+cmp_rebar_shim: 0000:05:00.0: ReBAR BAR1 -> 131072 MiB (ctrl 0x1101 @0xbc0)
+cmp_rebar_shim: 0000:06:00.0: ReBAR BAR1 -> 131072 MiB (ctrl 0x1101 @0xbc0)
+cmp_rebar_shim: 0000:09:00.0: REBAR ctrl now 0x1001 (size=16, 65536 MiB)
+cmp_rebar_shim: verify 0000:05:00.0 BAR1 0x2000000000-0x3fffffffff flags 0x10220c BAR3 0x1ffe000000-0x1fffffffff cmd 0x2
+cmp_rebar_shim: verify 0000:06:00.0 BAR1 0x4000000000-0x5fffffffff flags 0x10220c BAR3 0x6000000000-0x6001ffffff cmd 0x2
+cmp_rebar_shim: verify 0000:09:00.0 BAR1 0x7000000000-0x7fffffffff flags 0x10220c BAR3 0x6ffe000000-0x6fffffffff cmd 0x2
+```
+
+`lspci` from outside the module, the same boot:
+
+```text
+05:00.0 Region 1: Memory at 2000000000 (64-bit, prefetchable) [size=128G]
+05:00.0 Region 3: Memory at 1ffe000000 (64-bit, prefetchable) [size=32M]
+06:00.0 Region 1: Memory at 4000000000 (64-bit, prefetchable) [size=128G]
+06:00.0 Region 3: Memory at 6000000000 (64-bit, prefetchable) [size=32M]
+09:00.0 Region 1: Memory at 7000000000 (64-bit, prefetchable) [size=64G]
+09:00.0 Region 3: Memory at 6ffe000000 (64-bit, prefetchable) [size=32M]
+```
+
+The two A100 BAR1s and the CMP BAR1 are side by side with no alignment gap
+between them, each BAR3 in the gap its own BAR1 left, and no BAR3 between the
+BAR1s - which is the whole point of the packer, and 32 GiB of address space that
+the 0.1.x table spent on the CMP's BAR3 alone. `scripts/verify.sh` passed the
+BAR, window and plan checks. It reported the two `RegistryDwords` items as FAIL,
+correctly, because the box's driver had been removed and its parameters were
+therefore not set; see the notes.
+
 ## Notes
 
-- What is *not* hardware-tested: the 0.2.0 module code. The packer reproduces
-  Config B's validated addresses and `make test` checks that, but the refactor
-  has only been compiled and probed (`mode=0`) on the box, never committed from.
-  `mode=1` on Config A is the released, boot-validated path.
+- What is *not* tested on 0.2.0: the CUDA half. Config B's committed boot put the
+  BARs and windows where the plan said, but `RmInitAdapter` then failed on all
+  three GPUs with `(0x62:0x40:2674)`, and it failed for a reason that has nothing
+  to do with an address layout: that box's NVIDIA driver had been uninstalled
+  around its own leftovers, leaving a `580.142` kernel module against `610.57.04`
+  userland, and every boot on that box - with the shim writing nothing at all
+  included - logs `API mismatch: the client 'nvidia-smi' has the version
+  610.57.04, but this kernel module has the version 580.142`. A driver whose
+  kernel half and user half disagree cannot initialise a GPU however the BARs are
+  placed, and no P2P result from such a box means anything. `tools/p2p_test.py`
+  on 0.2.0 has to wait for a matching driver; it passed on Config B under 0.1.x.
+  Before blaming a layout for `RmInitAdapter failed`, compare
+  `/sys/module/nvidia/version` with `ls /usr/lib/x86_64-linux-gnu/libnvidia-ml.so.*`:
+  if they differ, that is the finding, and `nvidia-smi` failing with
+  `Driver/library version mismatch` says the same thing.
+- What is *not* hardware-tested either: `bar1_gib` / `peer_bar1_gib` overrides and
+  the ladder's middle rungs. The committed boot above is the case where every card
+  got the largest size it advertises, so nothing had to give way; the shrink path
+  is exercised by `tests/test_plan.c` only.
 - The driver logs `CMP BAR1: keeping stock size ... set NVreg_EnableResizableBar=1
   to resize` even with `EnableResizableBar: 1`; with `RMForceStaticBar1=1` it
   keeps the shim's 64 GiB static window. The `final size = 65536 MB` line is

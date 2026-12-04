@@ -37,6 +37,8 @@ stuck in `D`.
 | `REBAR cap unreadable (0xffffffff)` | BAR0/PCFG unmapped, GPU off D0 | cold reboot; check D0, BAR0, bridge windows |
 | `unlock did not take (0x..)` | not in D0 / PCFG inaccessible / wrong offsets | cold reboot, probe again; verify `CMP_PCFG_*`, `pcfg_offset` |
 | `RmInitAdapter failed`, `Booter status 0x65/0xffff` | BAR1 too small at probe | make the shim run before NVIDIA; cold reboot |
+| `RmInitAdapter failed! (0x62:0x40:2674)` on **every** GPU, `API mismatch: ... this kernel module has the version` in the same log | the `nvidia.ko` in the kernel and the userland libraries are different versions - a driver removed around its own leftovers. The BAR layout is not the cause: the same box, same shim, `commit=0`, logs the same mismatch | compare `/sys/module/nvidia/version` with `libnvidia-ml.so.*`; install a matching driver before believing any P2P result |
+| `pref window reads 0x..-0x.., wanted 0x..-0x..` | the bridge really did not take the window - the read-back decodes all four registers (base/limit words plus both upper dwords), so a mismatch here is the hardware, not the arithmetic | check the bridge is 64-bit prefetchable and the aperture can reach the address; the tree is rolled back and the cards stay as they were |
 | `nvidia-smi` hangs / D state | GSP failed on a 64 MiB BAR1 | stop the caller, `rmmod nvidia*` if possible, else cold reboot; don't loop |
 | `topo -p2p` = GNS, `canAccess=0` | NVIDIA loaded before the shim | cold reboot with the shim in the initramfs |
 | `CMP BAR1: keeping stock size` | benign with `RMForceStaticBar1=1` | check the `final size = 65536 MB` line |

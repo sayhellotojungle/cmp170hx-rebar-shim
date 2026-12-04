@@ -96,6 +96,26 @@ since 2026-11-04, then rewrites what it does with the addresses.
   guessing at how long `update-initramfs` takes, and lives in
   `scripts/shim-common.sh` so that `tests/test_scripts.sh` can drive all three
   answers with a stubbed `lsinitramfs`.
+- The commit path's own read-back was wrong, and it rejected the first committed
+  boot of the packer on the mixed machine: a bridge's prefetchable window is
+  **four** registers - base and limit words holding bits 31:20, plus two dwords
+  holding bits 63:32 - and `check_bridge_windows()` compared only the two dwords
+  against the plan. That is the window with its low 32 bits removed, so it agreed
+  only when a window began on a 4 GiB boundary: true of every window the fixed
+  `mode=1` layout ever made, and of no window the packer makes. All nine bridges
+  had accepted their writes, `lspci` agreed with the plan, and the module called
+  it a failed write and rolled the tree back. The encoding and decoding of the
+  quartet now live in [`shim_plan.h`](shim_plan.h) as
+  `shim_pref_window_encode()` / `shim_pref_window_decode()`, used by the writer
+  and the checker alike and round-tripped by `make test` over the windows this box
+  really used (267 checks at 0.2.0). `check_plan()` asks the same header whether a
+  window is writable at all before the module touches hardware.
+- `restore_windows()` on that same failed boot put the registers back and left the
+  kernel's resource tree describing the rejected plan, because it re-attached a
+  window only if it had come unattached - and after a full commit it never had.
+  Tree and hardware then disagreed, and the tree won. It restores both, parents
+  before children, and reads them back to make sure the rollback it announced is
+  the rollback that happened.
 - `mode=1` (the released behaviour: ReBAR resize plus the PCI core's allocator
   and the fixed 64 GiB top window) is deliberately unchanged, so the
   configuration that has been running keeps running.

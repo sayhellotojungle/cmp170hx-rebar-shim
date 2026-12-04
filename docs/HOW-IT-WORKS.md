@@ -283,13 +283,14 @@ capability layout differs.
 | `shim_plan_validate` | the independent re-check of the answer |
 | `print_plan` / `naive_span` / `asked_bytes` | log the plan next to what end to end cost |
 | `check_plan` | re-derive the plan against the live tree, before any write |
+| `shim_pref_window_encode` / `shim_pref_window_decode` / `shim_pref_window_representable` | the four registers a bridge window is made of, as one tested pair instead of two hand-written shift sequences |
 | `refuse_bound` | a target whose driver is bound stays untouched (`force=1`) |
 | `prepare_gpu` / `enable_gpu` / `gpu_decode` | D0, decode off and on, unlock |
 | `unlock_rebar` / `resize_target` | PCFG unlock, ReBAR control and BAR size fields |
 | `pin_one_bar` / `pin_bar_pair` | write a BAR pair into config space, read it back |
 | `pin_resource` / `restore_windows` | re-parent resources; put the old windows back on failure |
 | `write_bridge_pref_window` / `write_bridge_mem_window` | program the window registers |
-| `check_bridge_windows` | confirm the registers after the writes |
+| `read_bridge_pref_window` / `check_bridge_windows` | read all four window registers back and confirm them; the encoding and the decoding are the same pair of functions in `shim_plan.h`, so a window cannot be written one way and checked another |
 | `apply` | `mode=1`: released fixed-window path + PCI core allocation |
 | `apply5` | `mode=5`: pack, check, pin |
 | `probe_one` / `resource_test` | `mode=0` / `mode=2` |
@@ -301,7 +302,10 @@ compiler and runs the packer against both validated trees, a fragmented aperture
 shared bus, two GPUs behind one port, an unmoved sibling port, the descent when the
 aperture is too small (who gives way, in what order, and where a floor stops it), the
 choice between a low block that needs a degraded plan and a high block that does not,
-and the cases that must *not* produce a plan.
+the cases that must *not* produce a plan, and the four registers a bridge window is
+written into - every window the packer produces must survive being encoded into them
+and read back out, which is the comparison the module then makes against hardware, and
+the one it got wrong until a real bridge caught it ([`docs/TESTED-CONFIG.md`](TESTED-CONFIG.md)).
 [`tests/test_scripts.sh`](../tests/test_scripts.sh)
 builds a whole machine out of directories (fake sysfs, fake dmesg, fake module
 parameters) and checks `verify.sh` against it, including that each failure mode
