@@ -1081,6 +1081,63 @@ static void test_prod_box_constrained(void)
 	      ret);
 }
 
+/*
+ * The pre-flight that keeps a commit from being applied to part of a box. The
+ * values are the ones read off this box's three cards. sizes is the ReBAR
+ * supported-sizes field, bit i meaning 2^(20+i) MiB: the two A100s answer with
+ * twelve sizes from 64 MiB (bit 6) to 128 GiB (bit 17), the CMP with eleven from
+ * 64 MiB to 64 GiB (bit 16). The four failures are the shapes a card takes when it
+ * has been reset under the shim, which is how the module found this case: two
+ * cards resized, the third reading back all ones.
+ */
+static void test_card_answered(void)
+{
+	const unsigned a100_sizes = 0x3ffc0;	/* bits 6..17: 64 MiB .. 128 GiB */
+	const unsigned cmp_sizes = 0x1ffc0;	/* bits 6..16: 64 MiB .. 64 GiB  */
+	const int cap = 0xbc0 - 8;		/* where this box keeps ReBAR */
+	const int a100_bar1 = 17;		/* 128 GiB */
+	const int cmp_bar1 = 16;		/* 64 GiB  */
+
+	printf("\ntest_card_answered\n");
+
+	CHECK(shim_card_answered(0x10de, cap, 0x00110001, a100_sizes, a100_bar1) ==
+	      SHIM_OK, "an A100 at 128 GiB answers");
+	CHECK(shim_card_answered(0x10de, cap, 0x00100001, cmp_sizes, cmp_bar1) ==
+	      SHIM_OK, "the CMP at 64 GiB answers");
+
+	/* the card is not there any more */
+	CHECK(shim_card_answered(0xffff, cap, 0x00110001, a100_sizes, a100_bar1) ==
+	      SHIM_CARD_GONE,
+	      "a vendor id of all ones is a card that is not answering");
+	CHECK(shim_card_answered(0, cap, 0x00110001, a100_sizes, a100_bar1) ==
+	      SHIM_CARD_GONE,
+	      "a vendor id of zero is the same card, read the other way");
+
+	/* the card answers but its ReBAR capability does not - what a reset
+	 * leaves behind, and the case the module has to refuse
+	 */
+	CHECK(shim_card_answered(0x10de, cap, 0xffffffff, a100_sizes, a100_bar1) ==
+	      SHIM_CARD_NO_REBAR,
+	      "a ReBAR capability of all ones is no capability");
+	CHECK(shim_card_answered(0x10de, 0, 0, a100_sizes, a100_bar1) ==
+	      SHIM_CARD_NO_REBAR,
+	      "no ReBAR capability at all is caught the same way");
+
+	/* the card is up but has forgotten the size the plan is made of */
+	CHECK(shim_card_answered(0x10de, cap, 0x00110001, 0, a100_bar1) ==
+	      SHIM_CARD_NO_SIZE,
+	      "a card offering no sizes cannot take the plan's BAR1");
+	CHECK(shim_card_answered(0x10de, cap, 0x00110001, cmp_sizes, a100_bar1) ==
+	      SHIM_CARD_NO_SIZE,
+	      "the CMP asked for an A100's 128 GiB: it is not on its ladder");
+	CHECK(shim_card_answered(0x10de, cap, 0x00110001, a100_sizes, -1) ==
+	      SHIM_CARD_NO_SIZE,
+	      "a size that is not on any ladder is rejected, not shifted");
+	CHECK(shim_card_answered(0x10de, cap, 0x00110001, a100_sizes, 40) ==
+	      SHIM_CARD_NO_SIZE,
+	      "nor is one off the end of the bit field shifted into it");
+}
+
 int main(void)
 {
 	printf("shim_plan unit tests\n");
@@ -1103,6 +1160,7 @@ int main(void)
 	test_foreign_hole();
 	test_range_helpers();
 	test_pref_window_regs();
+	test_card_answered();
 	test_two_on_one_port();
 	test_impossible();
 

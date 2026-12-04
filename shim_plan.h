@@ -932,6 +932,44 @@ static inline int shim_shrink_next(struct shim_dev_req *devs, int ndevs)
 }
 
 /*
+ * Whether a card is in a state worth writing to, judged from what the caller read
+ * out of its config space. A commit walks the cards one after another, so a card
+ * that has stopped answering is not one failure among many: the cards before it
+ * have been resized already, and the box is left with two BARs on the plan's
+ * addresses and one card still on the BIOS's, decoding through windows written for
+ * a plan it is not part of. That is worse than no layout, and it is what a
+ * hand-issued function level reset produced on a live box - the ReBAR control word
+ * read back all ones, the resize under it returned -EIO, and two of three cards
+ * were already written. So ask every card first, and write nothing unless every
+ * one of them answers.
+ *
+ * @vendor is the vendor id as it read, not as dev->vendor says it should be;
+ * @rebar_cap is the ReBAR capability's offset, 0 when it is not there at all;
+ * @rebar_caps is that capability register read through the offset. A size the card
+ * no longer offers counts as not answering too: a card that came back from a reset
+ * has dropped its ReBAR settings, and resizing it against what the plan says would
+ * pin a BAR the card does not have.
+ */
+#define SHIM_CARD_GONE		1	/* config reads do not come back at all */
+#define SHIM_CARD_NO_REBAR	2	/* nothing here to tell the card anything */
+#define SHIM_CARD_NO_SIZE	3	/* the plan wants a size it does not offer */
+
+static inline int shim_card_answered(unsigned vendor, int rebar_cap,
+				     unsigned rebar_caps, unsigned sizes,
+				     int size_idx)
+{
+	if (vendor == 0xffffu || vendor == 0)
+		return SHIM_CARD_GONE;
+	if (!rebar_cap || rebar_caps == 0xffffffffu)
+		return SHIM_CARD_NO_REBAR;
+	if (size_idx < 0 || size_idx >= 32)
+		return SHIM_CARD_NO_SIZE;
+	if (!sizes || !(sizes & (1u << size_idx)))
+		return SHIM_CARD_NO_SIZE;
+	return SHIM_OK;
+}
+
+/*
  * Pack as much BAR1 as the aperture allows. The candidate space is split on the
  * ranges the top window may never cover: the `outside` ones, and the `foreign`
  * ones that belong to a subtree none of our windows decodes - another root

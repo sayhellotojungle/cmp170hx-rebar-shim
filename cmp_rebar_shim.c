@@ -2533,6 +2533,79 @@ static int pin_resource(struct pci_dev *dev, int resno, u64 start, u64 size,
 	return request_resource(leaf, r);
 }
 
+/*
+ * Read every card once more, and write none of them unless all of them answer.
+ *
+ * The commit below walks the cards in order: resize, then windows, then BAR
+ * addresses. A card that has stopped answering config reads fails somewhere in
+ * that walk, after the cards before it have been written - which leaves a box with
+ * two BARs on the plan's addresses, one card still on the BIOS's sizes, and bridge
+ * windows written for a layout that no longer describes anything. Nothing
+ * downstream can recover from that, the driver least of all: it reads as a GPU
+ * whose BARs are wrong, which is the thing this module is supposed to prevent.
+ *
+ * So this runs first, with the hardware untouched. A card that fails here is a
+ * card that would have failed halfway, and the answer is to leave the whole box as
+ * the firmware left it rather than half of it on a plan.
+ */
+static int preflight_targets(struct shim_tree *t)
+{
+	int i, bad = 0;
+
+	for (i = 0; i < t->ntargets; i++) {
+		struct shim_target *tg = &t->tg[i];
+		struct pci_dev *dev = tg->pdev;
+		u32 caps = 0, sizes;
+		u16 vendor = (u16) ~0;
+		int cap, why, idx;
+
+		if (pci_read_config_word(dev, PCI_VENDOR_ID, &vendor))
+			vendor = (u16) ~0;
+
+		cap = pci_find_ext_capability(dev, PCI_EXT_CAP_ID_REBAR);
+		if (cap && pci_read_config_dword(dev, cap + PCI_REBAR_CAP, &caps))
+			caps = ~0;
+
+		sizes = pci_rebar_get_possible_sizes(dev, 1);
+		idx = pci_rebar_bytes_to_size(tg->bar1);
+
+		why = shim_card_answered(vendor, cap, caps, sizes, idx);
+		if (why == SHIM_OK)
+			continue;
+
+		bad++;
+		if (why == SHIM_CARD_GONE)
+			pr_err(DRV_NAME ": %s does not answer config reads (vendor %#x): it is in a state this module cannot change, and writing the other cards around it would leave a layout half applied\n",
+			       pci_name(dev), vendor);
+		else if (why == SHIM_CARD_NO_REBAR)
+			pr_err(DRV_NAME ": %s has no readable ReBAR capability (cap %#x, control %#x): nothing here can be resized\n",
+			       pci_name(dev), cap, caps);
+		else
+			pr_err(DRV_NAME ": %s no longer offers the %llu MiB BAR1 the plan is made of (it offers %#x at index %d)\n",
+			       pci_name(dev), tg->bar1 >> 20, sizes, idx);
+	}
+
+	if (bad) {
+		pr_err(DRV_NAME ": %d of %d card(s) are not in a state to be written; nothing was changed and the BARs stay as the firmware left them\n",
+		       bad, t->ntargets);
+		return -EIO;
+	}
+
+	/* A BAR0 of no length is worth a line in the log and nothing more: this
+	 * runs from the initramfs, where the 32-bit BARs are not necessarily
+	 * assigned yet, and a card whose BAR0 never comes back is a card the
+	 * driver cannot reach no matter how well its BAR1 is sized here.
+	 */
+	for (i = 0; i < t->ntargets; i++)
+		if (!pci_resource_len(t->tg[i].pdev, 0))
+			pr_warn(DRV_NAME ": %s has no BAR0; the driver will not reach its registers, which sizing BAR1 cannot fix\n",
+				pci_name(t->tg[i].pdev));
+
+	pr_info(DRV_NAME ": all %d card(s) answered before the write, committing\n",
+		t->ntargets);
+	return 0;
+}
+
 static int apply5(bool do_commit)
 {
 	/* Module init is single-threaded and these are far too big for the
@@ -2632,6 +2705,13 @@ static int apply5(bool do_commit)
 	}
 
 	ret = refuse_bound(&t);
+	if (ret)
+		goto out;
+
+	/* 0. ask every card whether it is still there, before any of them is
+	 *    written: a layout applied to all but one card is not a layout
+	 */
+	ret = preflight_targets(&t);
 	if (ret)
 		goto out;
 
