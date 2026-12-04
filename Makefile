@@ -1,12 +1,22 @@
 obj-m += cmp_rebar_shim.o
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
+HOSTCC ?= gcc
+TEST_CFLAGS ?= -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter
 
 all:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
 
+# The address packer is pure arithmetic, so it is checked here, off hardware.
+test: tests/test_plan
+	./tests/test_plan
+
+tests/test_plan: tests/test_plan.c shim_plan.h
+	$(HOSTCC) $(TEST_CFLAGS) -I. $< -o $@
+
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
+	rm -f tests/test_plan
 
 install: all
 	bash ./scripts/install.sh
@@ -21,9 +31,10 @@ check:
 help:
 	@echo "targets:"
 	@echo "  make            build cmp_rebar_shim.ko for the running kernel"
+	@echo "  make test       build and run the address-packer unit tests (host gcc)"
 	@echo "  make install    install module + modprobe config + initramfs (root)"
 	@echo "  make uninstall  remove the above (root)"
 	@echo "  make check      shell syntax + python byte-compile"
 	@echo "  make clean      remove build artifacts"
 
-.PHONY: all clean install uninstall check help
+.PHONY: all test clean install uninstall check help

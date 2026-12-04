@@ -1,0 +1,798 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * shim_plan.h - packing of GPU BARs and the bridge windows in front of them.
+ *
+ * Pure arithmetic on addresses: no PCI access, no kernel state, so it can be
+ * unit-tested off-box (tests/test_plan.c). The module (cmp_rebar_shim.c)
+ * collects the topology, calls shim_pack_fit() and writes what comes back.
+ *
+ * The problem
+ * -----------
+ * A 64-bit prefetchable BAR must start at an address aligned to its own size,
+ * and a bridge window has to contain everything behind it. Laying BARs out end
+ * to end therefore costs two alignment steps per device: after a 128 GiB BAR1
+ * plus a 32 MiB BAR3, the next BAR1 has to move to the next 128 GiB boundary,
+ * so 32 MiB of real demand is paid for with 128 GiB of address space. Servers
+ * have aperture to spare; a consumer host bridge often does not, and that is
+ * exactly where the resize fails.
+ *
+ * What the packer does instead
+ * ----------------------------
+ * 1. Places BAR3 *below* its BAR1, inside the alignment gap BAR1 leaves
+ *    anyway, so the gap is used rather than paid for.
+ * 2. Packs the largest BAR1 first (best-fit-decreasing for alignment
+ *    constrained placement): fewer alignment jumps, tighter span.
+ * 3. Searches candidate blocks - the aperture minus the ranges the top window
+ *    may not cover (iGPU aperture, another root port) - so a fragmented
+ *    aperture is still used.
+ * 4. Walks each device's ReBAR-supported size list down, largest device
+ *    first, until the plan fits, and reports how often it shrank.
+ * 5. Never puts an address on something that belongs to somebody else; see
+ *    struct shim_foreign / struct shim_hold_req for who may live where.
+ *
+ * Conventions
+ * -----------
+ * - Ranges are inclusive; end < start means "empty".
+ * - BAR sizes are powers of two, in bytes; BAR1 is required for every device.
+ * - Windows are aligned to the bridge granularity (1 MiB).
+ * - buses[] is ordered parents before children; index 0 is the top window.
+ * - shim_plan_validate() re-checks every result; the module refuses to write
+ *   hardware unless the plan passes.
+ */
+#ifndef CMP_REBAR_SHIM_PLAN_H
+#define CMP_REBAR_SHIM_PLAN_H
+
+#define SHIM_OK		0
+#define SHIM_EINVAL	1
+#define SHIM_ENOSPC	2
+
+#define SHIM_WIN_GRAN	(1ULL << 20)
+#define SHIM_MAX_DEVS	16
+#define SHIM_MAX_BUS	32
+#define SHIM_MAX_RANGES	32
+#define SHIM_MAX_SIZES	16
+#define SHIM_MAX_TRIES	64
+
+typedef unsigned long long shim_u64;
+
+struct shim_range {
+	shim_u64 start, end;
+};
+
+/* One endpoint whose BARs we lay out. */
+struct shim_dev_req {
+	int id;			/* caller's key, e.g. (bus << 8) | devfn */
+	int bus;		/* index into buses[] this endpoint sits on */
+	shim_u64 bar1_size;	/* one entry of sizes[] */
+	shim_u64 bar3_size;	/* power of two, 0 = no BAR3 to place */
+	shim_u64 sizes[SHIM_MAX_SIZES];	/* supported BAR1 sizes, largest first */
+	int nsizes;
+};
+
+/* One bridge window we program. */
+struct shim_bus_req {
+	int id;			/* caller's key, e.g. the secondary bus number */
+	int parent;		/* index into buses[] holding the parent window,
+				 * -1 for the top window (which must be [0])
+				 */
+};
+
+/*
+ * A range that belongs to a device we do not move, somewhere in our subtree.
+ * @bus is the deepest window we program that may contain it (its ancestors may
+ * too); -1 means none may. @must_cover asks the top window to reach over it,
+ * which is how a sibling bridge window we cannot move widens the top window.
+ */
+struct shim_foreign {
+	struct shim_range range;
+	int bus;
+	int must_cover;
+};
+
+/* A range that must end up inside one specific window we program. */
+struct shim_hold_req {
+	int bus;		/* index into buses[] */
+	struct shim_range range;
+};
+
+struct shim_constraints {
+	struct shim_foreign foreign[SHIM_MAX_RANGES];
+	int nforeign;
+	struct shim_hold_req hold[SHIM_MAX_DEVS];
+	int nhold;
+	struct shim_range outside[SHIM_MAX_RANGES];	/* no window may touch */
+	int noutside;
+};
+
+struct shim_dev_plan {
+	int id;
+	shim_u64 bar1_start, bar1_size;
+	shim_u64 bar3_start, bar3_size;
+};
+
+struct shim_win_plan {
+	int id;
+	int parent;		/* index into wins[], -1 for the top window */
+	struct shim_range range;
+	int used;
+};
+
+struct shim_plan {
+	struct shim_dev_plan devs[SHIM_MAX_DEVS];
+	int ndevs;
+	struct shim_win_plan wins[SHIM_MAX_BUS];
+	int nbuses;
+	shim_u64 start, end;	/* the top window, == wins[0].range */
+	shim_u64 span;		/* end - start + 1 */
+	shim_u64 bytes;		/* bytes really claimed by BARs */
+	int shrinks;		/* how often a BAR1 had to be reduced */
+	int block;		/* candidate block that was used */
+};
+
+/* ------------------------------------------------------------------ */
+
+static inline int shim_is_pow2(shim_u64 v)
+{
+	return v != 0 && (v & (v - 1)) == 0;
+}
+
+static inline shim_u64 shim_align_up(shim_u64 v, shim_u64 a)
+{
+	return (v + a - 1) & ~(a - 1);
+}
+
+static inline shim_u64 shim_align_down(shim_u64 v, shim_u64 a)
+{
+	return v & ~(a - 1);
+}
+
+static inline int shim_overlap(struct shim_range a, struct shim_range b)
+{
+	return a.end >= b.start && b.end >= a.start;
+}
+
+/* Is @anc an ancestor of, or identical to, @idx? */
+static inline int shim_is_ancestor(const struct shim_bus_req *buses, int anc,
+				   int idx)
+{
+	int guard = 0;
+
+	while (idx >= 0 && guard++ <= SHIM_MAX_BUS) {
+		if (idx == anc)
+			return 1;
+		idx = buses[idx].parent;
+	}
+	return 0;
+}
+
+static inline int shim_valid_tree(const struct shim_bus_req *buses, int nbuses)
+{
+	int i;
+
+	if (!buses || nbuses < 1 || nbuses > SHIM_MAX_BUS)
+		return 0;
+	if (buses[0].parent >= 0)
+		return 0;
+	for (i = 0; i < nbuses; i++) {
+		if (buses[i].parent >= nbuses || buses[i].parent == i)
+			return 0;
+		if (buses[i].parent > i)	/* parents must come first */
+			return 0;
+	}
+	return 1;
+}
+
+static inline int shim_valid_devs(const struct shim_dev_req *devs, int ndevs,
+				  int nbuses)
+{
+	int i;
+
+	if (!devs || ndevs < 1 || ndevs > SHIM_MAX_DEVS)
+		return 0;
+	for (i = 0; i < ndevs; i++) {
+		if (devs[i].bus < 0 || devs[i].bus >= nbuses)
+			return 0;
+		if (!shim_is_pow2(devs[i].bar1_size))
+			return 0;
+		if (devs[i].bar3_size && !shim_is_pow2(devs[i].bar3_size))
+			return 0;
+		if (devs[i].bar3_size > devs[i].bar1_size)
+			return 0;
+	}
+	return 1;
+}
+
+static inline int shim_valid_constraints(const struct shim_constraints *c,
+					 int nbuses)
+{
+	int i;
+
+	if (!c)
+		return 0;
+	if (c->nforeign > SHIM_MAX_RANGES || c->nhold > SHIM_MAX_DEVS ||
+	    c->noutside > SHIM_MAX_RANGES)
+		return 0;
+	for (i = 0; i < c->nforeign; i++) {
+		if (c->foreign[i].range.end < c->foreign[i].range.start)
+			return 0;
+		if (c->foreign[i].bus >= nbuses)
+			return 0;
+	}
+	for (i = 0; i < c->nhold; i++) {
+		if (c->hold[i].bus < 0 || c->hold[i].bus >= nbuses)
+			return 0;
+		if (c->hold[i].range.end < c->hold[i].range.start)
+			return 0;
+	}
+	for (i = 0; i < c->noutside; i++) {
+		if (c->outside[i].end < c->outside[i].start)
+			return 0;
+	}
+	return 1;
+}
+
+/* The two BAR ranges of a planned device; the BAR3 range is empty if none. */
+static inline void shim_dev_ranges(const struct shim_dev_plan *d,
+				   struct shim_range *bar1,
+				   struct shim_range *bar3)
+{
+	bar1->start = d->bar1_start;
+	bar1->end = d->bar1_start + d->bar1_size - 1;
+	bar3->start = 1;	/* empty range: start > end */
+	bar3->end = 0;
+	if (d->bar3_size) {
+		bar3->start = d->bar3_start;
+		bar3->end = d->bar3_start + d->bar3_size - 1;
+	}
+}
+
+/* Do two planned devices touch each other's BARs? */
+static inline int shim_devs_cross(const struct shim_dev_plan *a,
+				  const struct shim_dev_plan *b)
+{
+	struct shim_range a1, a3, b1, b3;
+
+	shim_dev_ranges(a, &a1, &a3);
+	shim_dev_ranges(b, &b1, &b3);
+	if (shim_overlap(a1, b1))
+		return 1;
+	if (b->bar3_size && shim_overlap(a1, b3))
+		return 1;
+	if (a->bar3_size) {
+		if (shim_overlap(a3, b1))
+			return 1;
+		if (b->bar3_size && shim_overlap(a3, b3))
+			return 1;
+	}
+	return 0;
+}
+
+static inline int shim_dev_overlap(const struct shim_dev_plan *d,
+				   struct shim_range r)
+{
+	struct shim_range b1, b3;
+
+	shim_dev_ranges(d, &b1, &b3);
+	return shim_overlap(b1, r) || (d->bar3_size && shim_overlap(b3, r));
+}
+
+/* May the window at @win contain @f's range? Only its own subtree may. */
+static inline int shim_win_may_hold(const struct shim_bus_req *buses, int win,
+				    const struct shim_foreign *f)
+{
+	if (f->bus < 0)
+		return 0;
+	return shim_is_ancestor(buses, win, f->bus);
+}
+
+static inline const struct shim_dev_req *shim_find_req(const struct shim_dev_req *devs,
+						       int ndevs, int id)
+{
+	int i;
+
+	for (i = 0; i < ndevs; i++) {
+		if (devs[i].id == id)
+			return &devs[i];
+	}
+	return NULL;
+}
+
+/*
+ * Re-check a plan: alignment, containment, bridge granularity, that no BAR and
+ * no window sits on a range owned by somebody else, that a device's two BARs
+ * share one window and that unrelated windows do not overlap each other.
+ *
+ * SHIM_EINVAL means the plan itself is inconsistent (a bug); SHIM_ENOSPC means
+ * it is well formed but cannot coexist with the constraints.
+ */
+static inline int shim_plan_validate(const struct shim_bus_req *buses,
+				     int nbuses,
+				     const struct shim_dev_req *devs,
+				     int ndevs,
+				     const struct shim_constraints *c,
+				     const struct shim_plan *p)
+{
+	int i, j, k;
+
+	if (!shim_valid_tree(buses, nbuses) ||
+	    !shim_valid_devs(devs, ndevs, nbuses) ||
+	    !shim_valid_constraints(c, nbuses) || !p)
+		return SHIM_EINVAL;
+	if (p->nbuses != nbuses || p->ndevs != ndevs)
+		return SHIM_EINVAL;
+
+	for (i = 0; i < nbuses; i++) {
+		if (p->wins[i].id != buses[i].id ||
+		    p->wins[i].parent != buses[i].parent)
+			return SHIM_EINVAL;
+		if (!p->wins[i].used)
+			continue;
+		if (p->wins[i].range.start > p->wins[i].range.end)
+			return SHIM_EINVAL;
+		if (p->wins[i].range.start % SHIM_WIN_GRAN)
+			return SHIM_EINVAL;
+		if ((p->wins[i].range.end + 1) % SHIM_WIN_GRAN)
+			return SHIM_EINVAL;
+		if (buses[i].parent >= 0) {
+			if (!p->wins[buses[i].parent].used)
+				return SHIM_EINVAL;
+			if (p->wins[i].range.start < p->wins[buses[i].parent].range.start ||
+			    p->wins[i].range.end > p->wins[buses[i].parent].range.end)
+				return SHIM_EINVAL;
+		}
+	}
+
+	for (i = 0; i < ndevs; i++) {
+		const struct shim_dev_plan *d = &p->devs[i];
+		const struct shim_dev_req *r;
+		struct shim_range b1, b3;
+		int leaf;
+
+		r = shim_find_req(devs, ndevs, d->id);
+		if (!r)
+			return SHIM_EINVAL;
+		if (d->bar1_size != r->bar1_size || d->bar3_size != r->bar3_size)
+			return SHIM_EINVAL;
+		if (!shim_is_pow2(d->bar1_size))
+			return SHIM_EINVAL;
+		if (d->bar1_start % d->bar1_size)
+			return SHIM_EINVAL;
+
+		leaf = r->bus;
+		if (!p->wins[leaf].used)
+			return SHIM_EINVAL;
+
+		shim_dev_ranges(d, &b1, &b3);
+		if (b1.start < p->wins[leaf].range.start ||
+		    b1.end > p->wins[leaf].range.end)
+			return SHIM_EINVAL;
+		if (d->bar3_size) {
+			if (d->bar3_start % d->bar3_size)
+				return SHIM_EINVAL;
+			if (b3.start < p->wins[leaf].range.start ||
+			    b3.end > p->wins[leaf].range.end)
+				return SHIM_EINVAL;
+		}
+
+		/* Two BARs of one device on top of each other is a bug. */
+		if (d->bar3_size && shim_overlap(b1, b3))
+			return SHIM_EINVAL;
+
+		/* Someone else's range, or another device's BAR. */
+		for (k = 0; k < c->nforeign; k++) {
+			if (shim_dev_overlap(d, c->foreign[k].range))
+				return SHIM_ENOSPC;
+		}
+		for (k = 0; k < c->nhold; k++) {
+			if (shim_dev_overlap(d, c->hold[k].range))
+				return SHIM_ENOSPC;
+		}
+		for (j = 0; j < ndevs; j++) {
+			if (j == i)
+				continue;
+			if (shim_devs_cross(d, &p->devs[j]))
+				return SHIM_EINVAL;
+		}
+	}
+
+	for (i = 0; i < nbuses; i++) {
+		if (!p->wins[i].used)
+			continue;
+
+		for (k = 0; k < c->nforeign; k++) {
+			if (!shim_overlap(p->wins[i].range, c->foreign[k].range))
+				continue;
+			if (!shim_win_may_hold(buses, i, &c->foreign[k]))
+				return SHIM_ENOSPC;
+		}
+		for (k = 0; k < c->nhold; k++) {
+			if (c->hold[k].bus != i)
+				continue;
+			if (c->hold[k].range.start < p->wins[i].range.start ||
+			    c->hold[k].range.end > p->wins[i].range.end)
+				return SHIM_EINVAL;
+		}
+		for (k = 0; k < c->noutside; k++) {
+			if (shim_overlap(p->wins[i].range, c->outside[k]))
+				return SHIM_ENOSPC;
+		}
+	}
+
+	for (i = 0; i < c->nforeign; i++) {
+		if (!c->foreign[i].must_cover)
+			continue;
+		if (!p->wins[0].used)
+			return SHIM_EINVAL;
+		if (c->foreign[i].range.start < p->wins[0].range.start ||
+		    c->foreign[i].range.end > p->wins[0].range.end)
+			return SHIM_EINVAL;
+	}
+
+	/* Unrelated windows may not overlap: two bridges would then decode the
+	 * same address and a DMA would land on the wrong device.
+	 */
+	for (i = 0; i < nbuses; i++) {
+		if (!p->wins[i].used)
+			continue;
+		for (j = i + 1; j < nbuses; j++) {
+			if (!p->wins[j].used)
+				continue;
+			if (shim_is_ancestor(buses, i, j) ||
+			    shim_is_ancestor(buses, j, i))
+				continue;
+			if (shim_overlap(p->wins[i].range, p->wins[j].range))
+				return SHIM_ENOSPC;
+		}
+	}
+
+	if (!p->wins[0].used)
+		return SHIM_EINVAL;
+	if (p->start != p->wins[0].range.start || p->end != p->wins[0].range.end)
+		return SHIM_EINVAL;
+	if (p->span != p->end - p->start + 1)
+		return SHIM_EINVAL;
+
+	return SHIM_OK;
+}
+
+/* One first-fit attempt inside [base, limit]. @out is valid only on SHIM_OK. */
+static inline int shim_pack(const struct shim_bus_req *buses, int nbuses,
+			    const struct shim_dev_req *devs, int ndevs,
+			    const struct shim_constraints *c,
+			    shim_u64 base, shim_u64 limit,
+			    struct shim_plan *out)
+{
+	int order[SHIM_MAX_DEVS];
+	int i, j, k, n, pos, depth, ret;
+	shim_u64 cursor, b1, b3, a1, a3;
+	struct shim_range r, s;
+
+	if (!shim_valid_tree(buses, nbuses) ||
+	    !shim_valid_devs(devs, ndevs, nbuses) ||
+	    !shim_valid_constraints(c, nbuses))
+		return SHIM_EINVAL;
+	if (limit < base)
+		return SHIM_ENOSPC;
+
+	for (i = 0; i < ndevs; i++) {
+		if (devs[i].bar1_size > limit - base + 1)
+			return SHIM_ENOSPC;
+		order[i] = i;
+	}
+
+	/* Largest BAR1 first: fewer alignment jumps, tighter span. */
+	for (i = 1; i < ndevs; i++) {
+		k = order[i];
+		for (j = i - 1;
+		     j >= 0 && devs[order[j]].bar1_size < devs[k].bar1_size; j--)
+			order[j + 1] = order[j];
+		order[j + 1] = k;
+	}
+
+	for (i = 0; i < nbuses; i++) {
+		out->wins[i].id = buses[i].id;
+		out->wins[i].parent = buses[i].parent;
+		out->wins[i].range.start = 0;
+		out->wins[i].range.end = 0;
+		out->wins[i].used = 0;
+	}
+	out->nbuses = nbuses;
+	out->ndevs = 0;
+
+	cursor = shim_align_up(base, SHIM_WIN_GRAN);
+	for (n = 0; n < ndevs; n++) {
+		const struct shim_dev_req *d = &devs[order[n]];
+		struct shim_dev_plan *p = &out->devs[n];
+
+		a1 = d->bar1_size;
+		a3 = d->bar3_size ? d->bar3_size : a1;
+		p->id = d->id;
+		p->bar1_size = d->bar1_size;
+		p->bar3_size = d->bar3_size;
+
+		for (pos = 0; pos < SHIM_MAX_TRIES; pos++) {
+			int blocked = 0;
+
+			b1 = shim_align_up(cursor, a1);
+			if (b1 < cursor || b1 + a1 - 1 > limit)
+				return SHIM_ENOSPC;
+
+			/* BAR3 goes just below BAR1 when the gap can hold it. */
+			if (d->bar3_size) {
+				b3 = (b1 >= cursor + a3) ? b1 - a3 : b1 + a1;
+				if (b3 + a3 - 1 > limit)
+					return SHIM_ENOSPC;
+			} else {
+				b3 = b1;
+			}
+
+			r.start = b1;
+			r.end = b1 + a1 - 1;
+			if (d->bar3_size) {
+				if (b3 < r.start)
+					r.start = b3;
+				if (b3 + a3 - 1 > r.end)
+					r.end = b3 + a3 - 1;
+			}
+
+			/* Somebody else is in the way: step past them. */
+			for (i = 0; i < c->nforeign; i++) {
+				if (!shim_overlap(r, c->foreign[i].range))
+					continue;
+				cursor = shim_align_up(c->foreign[i].range.end + 1,
+						       SHIM_WIN_GRAN);
+				blocked = 1;
+				break;
+			}
+			for (i = 0; !blocked && i < c->nhold; i++) {
+				if (!shim_overlap(r, c->hold[i].range))
+					continue;
+				cursor = shim_align_up(c->hold[i].range.end + 1,
+						       SHIM_WIN_GRAN);
+				blocked = 1;
+				break;
+			}
+			if (!blocked)
+				break;
+			if (cursor > limit)
+				return SHIM_ENOSPC;
+		}
+		if (pos == SHIM_MAX_TRIES)
+			return SHIM_ENOSPC;
+
+		p->bar1_start = b1;
+		p->bar3_start = d->bar3_size ? b3 : 0;
+
+		/* Fold into the endpoint's window and every ancestor. */
+		j = d->bus;
+		for (depth = 0; j >= 0; depth++, j = buses[j].parent) {
+			if (depth > nbuses)
+				return SHIM_EINVAL;	/* parent cycle */
+			s = out->wins[j].range;
+			if (!out->wins[j].used) {
+				s.start = r.start;
+				s.end = r.end;
+				out->wins[j].used = 1;
+			} else {
+				if (r.start < s.start)
+					s.start = r.start;
+				if (r.end > s.end)
+					s.end = r.end;
+			}
+			out->wins[j].range = s;
+		}
+
+		cursor = r.end + 1;
+		if (cursor <= r.end)	/* wrapped */
+			return SHIM_ENOSPC;
+		out->ndevs = n + 1;
+	}
+
+	/* Ranges of devices we do not move but that sit behind our bridges:
+	 * the window we program for that bus, and every window above it, has
+	 * to keep covering them.
+	 */
+	for (i = 0; i < c->nhold; i++) {
+		j = c->hold[i].bus;
+		s = c->hold[i].range;
+		for (depth = 0; j >= 0; depth++, j = buses[j].parent) {
+			if (depth > nbuses)
+				return SHIM_EINVAL;	/* parent cycle */
+			if (!out->wins[j].used) {
+				out->wins[j].range = s;
+				out->wins[j].used = 1;
+				continue;
+			}
+			r = out->wins[j].range;
+			if (s.start < r.start)
+				r.start = s.start;
+			if (s.end > r.end)
+				r.end = s.end;
+			out->wins[j].range = r;
+		}
+	}
+
+	/* Round out to the bridge granularity. */
+	for (i = 0; i < nbuses; i++) {
+		if (!out->wins[i].used)
+			continue;
+		out->wins[i].range.start = shim_align_down(out->wins[i].range.start,
+							   SHIM_WIN_GRAN);
+		out->wins[i].range.end = shim_align_up(out->wins[i].range.end + 1,
+						       SHIM_WIN_GRAN) - 1;
+	}
+
+	/* The top window also has to reach over what it cannot move. */
+	for (i = 0; i < c->nforeign; i++) {
+		if (!c->foreign[i].must_cover)
+			continue;
+		r = out->wins[0].range;
+		if (!out->wins[0].used) {
+			r = c->foreign[i].range;
+		} else {
+			if (c->foreign[i].range.start < r.start)
+				r.start = c->foreign[i].range.start;
+			if (c->foreign[i].range.end > r.end)
+				r.end = c->foreign[i].range.end;
+		}
+		out->wins[0].range = r;
+		out->wins[0].used = 1;
+	}
+	if (!out->wins[0].used)
+		return SHIM_EINVAL;
+	out->wins[0].range.start = shim_align_down(out->wins[0].range.start,
+						   SHIM_WIN_GRAN);
+	out->wins[0].range.end = shim_align_up(out->wins[0].range.end + 1,
+					       SHIM_WIN_GRAN) - 1;
+
+	out->start = out->wins[0].range.start;
+	out->end = out->wins[0].range.end;
+	if (out->start < base || out->end > limit)
+		return SHIM_ENOSPC;
+
+	out->span = out->end - out->start + 1;
+	out->bytes = 0;
+	for (i = 0; i < ndevs; i++)
+		out->bytes += out->devs[i].bar1_size + out->devs[i].bar3_size;
+
+	ret = shim_plan_validate(buses, nbuses, devs, ndevs, c, out);
+	if (ret)
+		return ret;
+	return SHIM_OK;
+}
+
+/* Index of bar1_size in the supported-size ladder, -1 if not on it. */
+static inline int shim_size_index(const struct shim_dev_req *d)
+{
+	int i;
+
+	for (i = 0; i < d->nsizes; i++) {
+		if (d->sizes[i] == d->bar1_size)
+			return i;
+	}
+	return -1;
+}
+
+/* Step the largest BAR1 that still has a smaller supported size down one. */
+static inline int shim_shrink_largest(struct shim_dev_req *devs, int ndevs)
+{
+	int i, at, pick = -1;
+	shim_u64 best = 0;
+
+	for (i = 0; i < ndevs; i++) {
+		at = shim_size_index(&devs[i]);
+		if (at < 0 || at + 1 >= devs[i].nsizes)
+			continue;
+		if (pick < 0 || devs[i].bar1_size > best) {
+			pick = i;
+			best = devs[i].bar1_size;
+		}
+	}
+	if (pick < 0)
+		return 0;
+
+	devs[pick].bar1_size = devs[pick].sizes[shim_size_index(&devs[pick]) + 1];
+	return 1;
+}
+
+/*
+ * Pack as much BAR1 as the aperture allows. The candidate space is split on the
+ * `outside` ranges; the first block that fits wins, because it is the lowest
+ * range the firmware left free. When a block cannot hold the request, the
+ * largest device is shrunk to its next supported size and retried.
+ *
+ * May lower devs[].bar1_size, and does on success: pass a scratch copy if you
+ * need the original request afterwards.
+ */
+static inline int shim_pack_fit(const struct shim_bus_req *buses, int nbuses,
+				struct shim_dev_req *devs, int ndevs,
+				const struct shim_constraints *c,
+				shim_u64 base, shim_u64 limit, int allow_shrink,
+				struct shim_plan *out, int *shrinks)
+{
+	struct shim_range outside[SHIM_MAX_RANGES];
+	struct shim_range blocks[SHIM_MAX_RANGES + 1];
+	shim_u64 want[SHIM_MAX_DEVS];
+	shim_u64 cur;
+	int i, b, s, nblocks = 0, tries, ret, tail;
+
+	if (!shim_valid_tree(buses, nbuses) ||
+	    !shim_valid_devs(devs, ndevs, nbuses) ||
+	    !shim_valid_constraints(c, nbuses) || !out)
+		return SHIM_EINVAL;
+
+	for (i = 0; i < ndevs; i++) {
+		if (devs[i].nsizes < 1 || shim_size_index(&devs[i]) < 0)
+			return SHIM_EINVAL;
+		want[i] = devs[i].bar1_size;
+	}
+
+	for (i = 0; i < c->noutside; i++)
+		outside[i] = c->outside[i];
+	for (i = 1; i < c->noutside; i++) {	/* insertion sort by start */
+		struct shim_range key = outside[i];
+
+		for (s = i - 1; s >= 0 && outside[s].start > key.start; s--)
+			outside[s + 1] = outside[s];
+		outside[s + 1] = key;
+	}
+
+	cur = base;
+	tail = 1;
+	for (i = 0; i < c->noutside && cur <= limit; i++) {
+		if (outside[i].end < cur || outside[i].start > limit)
+			continue;
+		if (outside[i].start > cur) {
+			if (nblocks >= SHIM_MAX_RANGES + 1)
+				return SHIM_EINVAL;
+			blocks[nblocks].start = cur;
+			blocks[nblocks].end = outside[i].start - 1;
+			nblocks++;
+		}
+		if (outside[i].end >= limit) {
+			tail = 0;	/* the rest of the space is not ours */
+			break;
+		}
+		cur = outside[i].end + 1;
+		if (cur <= outside[i].end)	/* wrapped */
+			return SHIM_ENOSPC;
+	}
+	if (tail && cur <= limit) {
+		if (nblocks >= SHIM_MAX_RANGES + 1)
+			return SHIM_EINVAL;
+		blocks[nblocks].start = cur;
+		blocks[nblocks].end = limit;
+		nblocks++;
+	}
+	if (!nblocks)
+		return SHIM_ENOSPC;
+
+	for (b = 0; b < nblocks; b++) {
+		for (i = 0; i < ndevs; i++)
+			devs[i].bar1_size = want[i];
+
+		for (tries = 0; tries <= SHIM_MAX_TRIES; tries++) {
+			ret = shim_pack(buses, nbuses, devs, ndevs, c,
+					blocks[b].start, blocks[b].end, out);
+			if (ret == SHIM_OK) {
+				out->block = b;
+				out->shrinks = tries;
+				if (shrinks)
+					*shrinks = tries;
+				return SHIM_OK;
+			}
+			if (ret != SHIM_ENOSPC)
+				return ret;	/* a bug, not a lack of room */
+			if (!allow_shrink || !shim_shrink_largest(devs, ndevs))
+				break;
+		}
+	}
+
+	for (i = 0; i < ndevs; i++)
+		devs[i].bar1_size = want[i];
+	if (shrinks)
+		*shrinks = 0;
+	return SHIM_ENOSPC;
+}
+
+#endif /* CMP_REBAR_SHIM_PLAN_H */
