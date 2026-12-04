@@ -8,8 +8,10 @@ all:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
 
 # The address packer is pure arithmetic, so it is checked here, off hardware.
+# The verify scripts are checked the same way, against a box described by files.
 test: tests/test_plan
 	./tests/test_plan
+	bash tests/test_scripts.sh
 
 tests/test_plan: tests/test_plan.c shim_plan.h
 	$(HOSTCC) $(TEST_CFLAGS) -I. $< -o $@
@@ -25,7 +27,7 @@ uninstall:
 	bash ./scripts/uninstall.sh
 
 check:
-	bash -n scripts/*.sh
+	bash -n scripts/*.sh tests/*.sh
 	python3 -m py_compile tools/p2p_test.py
 
 help:

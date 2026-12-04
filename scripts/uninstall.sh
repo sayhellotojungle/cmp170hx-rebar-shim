@@ -30,11 +30,12 @@ run() {
 run rm -f "$CONF"
 
 if [ -f "$INITRAMS" ] \
-   && grep -qE '^[[:space:]]*cmp_rebar_shim[[:space:]]*$' "$INITRAMS"; then
+   && grep -qE '^[[:space:]]*cmp_rebar_shim([[:space:]]|$)' "$INITRAMS"; then
     if [ "$DRY_RUN" -eq 1 ]; then
         echo "  + remove cmp_rebar_shim from $INITRAMS"
     else
-        sed -i '/^[[:space:]]*cmp_rebar_shim[[:space:]]*$/d' "$INITRAMS"
+        # the line may carry module parameters, "cmp_rebar_shim mode=5"
+        sed -i -re '/^[[:space:]]*cmp_rebar_shim([[:space:]]|$)/d' "$INITRAMS"
         echo "removed cmp_rebar_shim from $INITRAMS"
     fi
 fi

@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+#
+# Helpers shared by verify.sh and check_boot_logs.sh. Nothing here decides
+# pass or fail; it only turns the module's own state into shell variables, so
+# that the checks never hard-code a card count, a device ID or a bus number.
+#
+# The three paths below can be pointed somewhere else for testing: the checks
+# run against a fake sysfs tree in tests/, off any GPU at all.
+#
+PARAMS="${CMP_REBAR_PARAMS:-/sys/module/cmp_rebar_shim/parameters}"
+SYSFS_DEVS="${CMP_REBAR_SYSFS_DEVS:-/sys/bus/pci/devices}"
+DMESG_FILE="${CMP_REBAR_DMESG:-}"
+NVIDIA_PARAMS="${CMP_REBAR_NVIDIA_PARAMS:-}"
+LSPCI_OUT="${CMP_REBAR_LSPCI:-}"
+
+shim_loaded() {
+    [ -d "$PARAMS" ]
+}
+
+# The kernel log, or the file it was pointed at. Everything the checks compare
+# against comes from what the module said at load time.
+shim_dmesg() {
+    if [ -n "$DMESG_FILE" ]; then
+        cat "$DMESG_FILE" 2>/dev/null
+    else
+        dmesg 2>/dev/null
+    fi
+}
+
+# /proc/driver/nvidia/params, or the file it was pointed at.
+shim_nvidia_params() {
+    if [ -n "$NVIDIA_PARAMS" ]; then
+        cat "$NVIDIA_PARAMS" 2>/dev/null
+    elif [ -r /proc/driver/nvidia/params ]; then
+        timeout 5s cat /proc/driver/nvidia/params 2>/dev/null
+    fi
+}
+
+# Every prefetchable window the bridges decode, one "start end" pair per line.
+# Returns 2 when there is no way to ask.
+shim_pref_windows() {
+    local src=""
+    if [ -n "$LSPCI_OUT" ]; then
+        [ -r "$LSPCI_OUT" ] || return 2
+        src="$(cat "$LSPCI_OUT")"
+    elif command -v lspci >/dev/null 2>&1; then
+        src="$(lspci -vv 2>/dev/null)"
+    else
+        return 2
+    fi
+    printf '%s\n' "$src" \
+        | sed -n 's/.*[Pp]refetchable memory behind bridge: *\([0-9a-f]*\)-\([0-9a-f]*\).*/0x\1 0x\2/p'
+}
+
+# param NAME DEFAULT
+param() {
+    local name="$1" def="${2-}"
+    if [ -r "$PARAMS/$name" ]; then
+        cat "$PARAMS/$name" 2>/dev/null || printf '%s' "$def"
+    else
+        printf '%s' "$def"
+    fi
+}
+
+# "0x20c2,0x2082" -> "0x20c2 0x2082". Accepts decimal or hex, because that is
+# what the module parameters accept, and prints everything as hex so that the
+# sysfs files can be compared with =. A case pattern built by expansion would
+# not work: bash only reads | as alternation in the source text, not in the
+# value of a variable, so the lists are matched one ID at a time instead.
+id_list() {
+    local list="${1//,/ }" out="" id
+    for id in $list; do
+        case "$id" in
+            "") ;;
+            0x*) ;;
+            *) id="$(printf '0x%04x' "$id" 2>/dev/null || printf '0x%s' "$id")" ;;
+        esac
+        out="${out:+$out }$id"
+    done
+    printf '%s' "$out"
+}
+
+# Is $2 in the space separated list $1?
+in_list() {
+    local needle="$1" item
+    shift
+    for item in "$@"; do
+        [ "$item" = "$needle" ] && return 0
+    done
+    return 1
+}
+
+# Read one BAR out of /sys/bus/pci/devices/NNNN:BB:DD.F/resource. Prints
+# "start end size" in decimal, which is what the arithmetic comparisons want;
+# render with printf '%#x'. Fails when the BAR is absent or reads as nothing,
+# which is how an unimplemented BAR shows up (start == end == 0, size 1).
+pci_bar() {
+    local dir="$1" bar="$2" line s e
+    [ -r "$dir/resource" ] || return 1
+    line="$(sed -n "$((bar + 1))p" "$dir/resource")"
+    set -- $line
+    [ $# -ge 2 ] || return 1
+    s="$1"
+    e="$2"
+    [ $((e)) -gt $((s)) ] || return 1
+    printf '%d %d %d\n' "$((s))" "$((e))" "$((e - s + 1))"
+}
+
+# What the module asked for, in bytes.
+shim_init_expected() {
+    SHIM_MODE="$(param mode 0)"
+    SHIM_COMMIT="$(param commit N)"
+    SHIM_FIT="$(param fit_auto Y)"
+    SHIM_WANT_CMP="$(( $(param bar1_gib 0) << 30 ))"
+    SHIM_WANT_PEER="$(( $(param peer_bar1_gib 0) << 30 ))"
+    SHIM_WANT_BAR3="$(( $(param bar3_mib 0) << 20 ))"
+    SHIM_PEER_CLASS="$(param peer_class 0)"
+    # shellcheck disable=SC2206
+    SHIM_CMP_IDS=($(id_list "$(param cmp_devices 0x20c2,0x2082)"))
+    # shellcheck disable=SC2206
+    SHIM_PEER_IDS=($(id_list "$(param peer_devices 0x20b5,0x20b0,0x20b2,0x20b7)"))
+    SHIM_CMP_TXT="${SHIM_CMP_IDS[*]:-none}"
+    SHIM_PEER_TXT="${SHIM_PEER_IDS[*]:-none}"
+}
+
+# Is this vendor/device/class one of the GPUs the shim lays out? Echoes "cmp",
+# "peer" or nothing.
+shim_kind() {
+    local dev_id="$1" cls="$2" size1="${3-0}"
+
+    if in_list "$dev_id" ${SHIM_CMP_IDS[@]+"${SHIM_CMP_IDS[@]}"}; then
+        printf 'cmp'
+        return
+    fi
+    if in_list "$dev_id" ${SHIM_PEER_IDS[@]+"${SHIM_PEER_IDS[@]}"}; then
+        printf 'peer'
+        return
+    fi
+    if [ "$SHIM_PEER_CLASS" = "1" ] && [ "$SHIM_WANT_PEER" -gt 0 ] \
+       && [ "${size1:-0}" -ge $((1 << 30)) ]; then
+        case "$cls" in
+            0x0302*) printf 'peer' ;;
+        esac
+    fi
+}
+
+# The layout the module logged: "packed top window 0x..-0x.." and one
+# "BAR1 0x..+.. MiB BAR3 0x..+.. MiB" line per card.
+shim_plan_lines() {
+    shim_dmesg | grep -E 'cmp_rebar_shim: (packed top window|window |.*BAR1 0x)' \
+        | tail -n 40
+}
+
+shim_planned_range() {
+    local line
+    line="$(shim_dmesg \
+        | grep -o 'packed top window 0x[0-9a-f]*-0x[0-9a-f]*' | tail -n1)"
+    [ -n "$line" ] || return 1
+    line="${line##* }"
+    printf '%s %s\n' "${line%%-*}" "${line##*-}"
+}
+
+# The plan the module logged for one device, as
+# "bar1_start bar1_mib bar3_start bar3_mib"; bar3 is empty when it asked for
+# none. Nothing when the module did not log a plan for this card.
+shim_planned_bar() {
+    local bdf="$1" line b1 b1sz b3 b3sz
+    line="$(shim_dmesg \
+        | grep -o "$bdf BAR1 0x[0-9a-f]*+[0-9]* MiB BAR3 0x[0-9a-f]*+[0-9]* MiB" \
+        | tail -n1)"
+    [ -n "$line" ] || return 1
+    if [[ $line =~ BAR1\ (0x[0-9a-f]+)\+([0-9]+)\ MiB\ BAR3\ (0x[0-9a-f]+)\+([0-9]+)\ MiB ]]; then
+        b1="${BASH_REMATCH[1]}"
+        b1sz="${BASH_REMATCH[2]}"
+        b3="${BASH_REMATCH[3]}"
+        b3sz="${BASH_REMATCH[4]}"
+    else
+        return 1
+    fi
+    [ "$b3sz" -gt 0 ] 2>/dev/null || b3=""
+    printf '%s %s %s %s\n' "$b1" "$b1sz" "$b3" "$b3sz"
+}
