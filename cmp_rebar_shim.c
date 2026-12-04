@@ -287,14 +287,67 @@ static int rebar_ctrl_pos(struct pci_dev *dev, int bar)
  */
 #define BAR1_MAX_ASK		SZ_1T
 
+/*
+ * Does this card's answer about its own BAR1 sizes deserve to be believed?
+ *
+ * A CMP whose vendor capability is locked answers with a mask of exactly one
+ * size - the one it happens to be sitting at. Measured on the tested box: at
+ * cold boot the config-space mask is 0x40 (64 MiB alone) and the PCFG copy of
+ * the capability reads 0x400, while the same card after it has been unlocked
+ * advertises 0x1ffc0, eleven sizes from 64 MiB up to 64 GiB. Believing the
+ * locked answer is not merely wrong, it is wrong in the direction of ruin: the
+ * card would be laid out at 64 MiB, which is the size a driver cannot
+ * initialise against, and the shim would have written that.
+ *
+ * Peers are not affected: their capability is not vendor-locked, and the A100s
+ * on this box answer the same twelve sizes whether or not the shim has run.
+ *
+ * A single-entry mask alone is not the test, because a card that really only
+ * supports one size legitimately has one. So for a CMP we also look at the
+ * PCFG capability the unlock uses. When that cannot be read at all, the answer
+ * is assumed untrustworthy: guessing wrong here costs an error message, while
+ * guessing wrong the other way costs the machine its GPU.
+ */
+static bool rebar_answer_locked(struct pci_dev *dev, u32 mask)
+{
+	void __iomem *pcfg;
+	u32 cap;
+
+	if (!is_cmp(dev))
+		return false;
+	if (hweight32(mask) > 1)
+		return false;	/* more than one size: it is answering honestly */
+	if (!pci_resource_len(dev, 0) ||
+	    pci_resource_len(dev, 0) < pcfg_offset + pcfg_len)
+		return true;
+	if (!read_mmio)
+		return true;	/* not allowed to look, so not allowed to trust */
+
+	/* readl() only: this runs during a probe, which does not enable memory
+	 * decode, unlock anything, or otherwise leave a mark.
+	 */
+	pcfg = ioremap(pci_resource_start(dev, 0) + pcfg_offset, pcfg_len);
+	if (!pcfg)
+		return true;
+	cap = readl(pcfg + CMP_REBAR_CAP_BAR1);
+	iounmap(pcfg);
+	if (cap == 0xffffffff)
+		return true;
+	return !(cap & BIT(CMP_REBAR_CAP_BIT));
+}
+
 /* The largest BAR1 this card advertises through ReBAR, 0 when it advertises
- * none: the size the card itself says it can reach, which is what "as big as
- * possible" means when the caller did not name a size.
+ * none or will not say (rebar_answer_locked()): the size the card itself says
+ * it can reach, which is what "as big as possible" means when the caller did
+ * not name a size.
  */
 static u64 card_max_bar1(struct pci_dev *dev)
 {
 	u32 mask = pci_rebar_get_possible_sizes(dev, 1);
 	u64 top;
+
+	if (rebar_answer_locked(dev, mask))
+		return 0;	/* the caller says why: it knows whether it may unlock */
 
 	/* All ones is what config space says when the device is not answering -
 	 * a GPU in D3 has no ReBAR capability to read - and no mask at all is
@@ -999,17 +1052,22 @@ static void write_bridges_walk(struct pci_bus *bus)
 }
 
 /*
- * The CMP hides its BAR1 resize behind a vendor lock: poke the CYA and
- * BAR1_CONFIG registers in the PCFG window reached through BAR0, then write
- * the size index into the PCFG copy of the ReBAR control register. The values
- * are the ones validated on TU102; see pcfg_offset/pcfg_len if yours differ.
+ * The CMP hides its BAR1 resize behind a vendor lock.
+ *
+ * Open it: poke the CYA and BAR1_CONFIG registers in the PCFG window reached
+ * through BAR0, which makes the card's own Supported field readable, so that
+ * rebar_answer_locked() can be believed. This is a write to the card, so
+ * callers that are only looking must not call it. The register values are the
+ * ones validated on TU102; see pcfg_offset/pcfg_len if yours differ.
+ *
+ * Returns 1 when the lock had to be opened, 0 when it was already open, and a
+ * negative errno when the card refused.
  */
-static int unlock_rebar(struct pci_dev *dev, u64 bytes)
+static int unlock_cap(struct pci_dev *dev)
 {
 	void __iomem *pcfg;
 	u16 cmd;
-	u32 cap, ctrl;
-	int idx = pci_rebar_bytes_to_size(bytes);
+	u32 cap;
 	int ret = 0;
 
 	if (!pci_resource_len(dev, 0)) {
@@ -1041,9 +1099,12 @@ static int unlock_rebar(struct pci_dev *dev, u64 bytes)
 		ret = -EIO;
 		goto out;
 	}
-	if (!(cap & BIT(CMP_REBAR_CAP_BIT)))
-		pr_info(DRV_NAME ": %s: REBAR cap locked (%#x), unlocking\n",
-			pci_name(dev), cap);
+	if (cap & BIT(CMP_REBAR_CAP_BIT)) {
+		ret = 0;		/* somebody (us, on a previous pass) opened it */
+		goto out;
+	}
+	pr_info(DRV_NAME ": %s: REBAR cap locked (%#x), unlocking\n",
+		pci_name(dev), cap);
 
 	writel(CMP_CYA_UNLOCK_KEY, pcfg + CMP_CYA_RESIZE_BAR1);
 	writel(CMP_BAR1_UNLOCK_KEY, pcfg + CMP_BAR1_CONFIG);
@@ -1052,6 +1113,41 @@ static int unlock_rebar(struct pci_dev *dev, u64 bytes)
 		pr_err(DRV_NAME ": %s: unlock did not take (%#x)\n",
 		       pci_name(dev), cap);
 		ret = -EIO;
+		goto out;
+	}
+	ret = 1;
+out:
+	pci_write_config_word(dev, PCI_COMMAND, cmd);
+	iounmap(pcfg);
+	return ret;
+}
+
+/* Say how big BAR1 shall be, by writing the size index into the PCFG copy of
+ * the ReBAR control register. The capability has to be open already, so this is
+ * called right after unlock_cap() (see unlock_rebar()), which also checked that
+ * BAR0 is big enough to hold the PCFG window this maps.
+ */
+static int write_size_index(struct pci_dev *dev, u64 bytes)
+{
+	void __iomem *pcfg;
+	u32 ctrl;
+	u16 cmd;
+	int idx = pci_rebar_bytes_to_size(bytes);
+	int ret = 0;
+
+	/* Same reason unlock_cap() does it: a GPU the driver left in D3 answers
+	 * a PCFG read with all ones unless memory decoding is on, and a write
+	 * nobody can read back is the failure mode this whole function exists to
+	 * catch.
+	 */
+	pci_read_config_word(dev, PCI_COMMAND, &cmd);
+	if (!(cmd & PCI_COMMAND_MEMORY))
+		pci_write_config_word(dev, PCI_COMMAND, cmd | PCI_COMMAND_MEMORY);
+
+	pcfg = ioremap(pci_resource_start(dev, 0) + pcfg_offset, pcfg_len);
+	if (!pcfg) {
+		pr_err(DRV_NAME ": %s: ioremap PCFG failed\n", pci_name(dev));
+		ret = -ENOMEM;
 		goto out;
 	}
 
@@ -1069,23 +1165,87 @@ static int unlock_rebar(struct pci_dev *dev, u64 bytes)
 	pr_info(DRV_NAME ": %s: REBAR ctrl now %#x (size=%u, %llu MiB)\n",
 		pci_name(dev), ctrl, (ctrl >> 8) & 0x3f, bytes >> 20);
 out:
-	pci_write_config_word(dev, PCI_COMMAND, cmd);
 	iounmap(pcfg);
+	pci_write_config_word(dev, PCI_COMMAND, cmd);
 	return ret;
+}
+
+/* The two steps a CMP needs: open the lock the card's resize hides behind, then
+ * tell it how big to make BAR1.
+ */
+/* The two steps a CMP needs in one call: open the lock the card hides its
+ * resize behind, then tell it how big to make BAR1.
+ */
+static int unlock_rebar(struct pci_dev *dev, u64 bytes)
+{
+	int ret = unlock_cap(dev);
+
+	if (ret < 0)
+		return ret;
+	return write_size_index(dev, bytes);
+}
+
+/*
+ * How big this card's BAR1 should be, asking the card when the caller did not
+ * name a size, and printing the reason whenever there is no size to be had.
+ *
+ * Asking is what a locked CMP cannot answer to: it reports only the size it is
+ * sitting at (see rebar_answer_locked()), and bar1_want() then falls back to
+ * the size its framebuffer needs. Unlocking is a write, so it happens here only
+ * when the caller is committing - the same path that unlocks the card to
+ * program the BAR a moment later anyway. A dry run does not get to find out
+ * what the card would have said, and says so in the log instead.
+ */
+static int ask_bar1(struct pci_dev *dev, bool cmp, bool do_commit, u64 *bytes)
+{
+	u64 named = cmp ? bar1_gib : peer_bar1_gib;
+	bool locked = false;
+	u32 mask = 0;
+	u64 want;
+
+	*bytes = 0;
+
+	if (!named && cmp) {
+		mask = pci_rebar_get_possible_sizes(dev, 1);
+		locked = rebar_answer_locked(dev, mask);
+		if (locked && do_commit) {
+			if (unlock_cap(dev) < 0)
+				return -EIO;
+			mask = pci_rebar_get_possible_sizes(dev, 1);
+			locked = rebar_answer_locked(dev, mask);
+		}
+	}
+
+	want = bar1_want(dev, cmp);
+	if (!want) {
+		pr_err(DRV_NAME ": %s: no BAR1 size to ask for: the card advertises none and %s is 0\n",
+		       pci_name(dev), cmp ? "bar1_gib" : "peer_bar1_gib");
+		return -EINVAL;
+	}
+	if (locked) {
+		/* Not an answer to rely on, so say whose number it is, and let
+		 * the floor keep the packer from shrinking a card nobody measured.
+		 */
+		if (do_commit)
+			pr_err(DRV_NAME ": %s: BAR1 sizes still unreadable, its ReBAR capability is locked after the unlock (mask %#x): asking for the %llu MiB its framebuffer needs, the size this card is expected to reach, and the packer will not shrink it below that\n",
+			       pci_name(dev), mask, want >> 20);
+		else
+			pr_info(DRV_NAME ": %s: BAR1 sizes unreadable, its ReBAR capability is locked (mask %#x): this %llu MiB is the size its framebuffer needs, not an answer from the card. The committed path unlocks it and asks it again\n",
+				pci_name(dev), mask, want >> 20);
+	}
+	*bytes = want;
+	return 0;
 }
 
 static int prepare_gpu(struct pci_dev *dev, bool do_commit)
 {
 	struct resource *r1 = &dev->resource[1];
 	struct resource *r3 = &dev->resource[3];
-	u64 want = bar1_want(dev, is_cmp(dev));
+	u64 want = 0;
 	u16 cmd = 0;
 
-	if (!want) {
-		pr_err(DRV_NAME ": %s: no BAR1 size to ask for: the card advertises none and the parameter is 0\n",
-		       pci_name(dev));
+	if (ask_bar1(dev, is_cmp(dev), do_commit, &want))
 		return -EINVAL;
-	}
 
 	pr_info(DRV_NAME ": GPU %s: BAR1 %#llx/%#llx BAR3 %#llx/%#llx -> %llu MiB/%llu MiB\n",
 		pci_name(dev),
@@ -1708,7 +1868,7 @@ static int target_ladder(struct pci_dev *dev, u64 want, u64 *sizes, int max)
  * takes a real reference per target, so nothing leaks whichever way the scan
  * ends.
  */
-static int collect_tree(struct shim_tree *t)
+static int collect_tree(struct shim_tree *t, bool do_commit)
 {
 	struct pci_dev *dev;
 	struct pci_bus *bus, *top;
@@ -1718,10 +1878,6 @@ static int collect_tree(struct shim_tree *t)
 	memset(t, 0, sizeof(*t));
 
 	for_each_pci_dev(dev) {
-		bool cmp;
-		u64 want;
-		u64 floor;
-
 		if (!is_target(dev))
 			continue;
 		if (nfound >= SHIM_MAX_DEVS) {
@@ -1729,29 +1885,8 @@ static int collect_tree(struct shim_tree *t)
 			pci_dev_put(dev);
 			return -E2BIG;
 		}
-		cmp = is_cmp(dev);
-		want = bar1_want(dev, cmp);
-		floor = bar1_floor(dev, cmp, want);
-		if (!want) {
-			pr_err(DRV_NAME ": %s: no BAR1 size to ask for: the card advertises none and %s is 0\n",
-			       pci_name(dev), cmp ? "bar1_gib" : "peer_bar1_gib");
-			pci_dev_put(dev);
-			return -EINVAL;
-		}
 		found[nfound][0] = dev->bus->number;
 		found[nfound][1] = dev->devfn;
-		/*
-		 * floor 0 is not "may be zero": it means the card has no floor
-		 * of its own and may go to the bottom of its ladder, which the
-		 * `ask bus idx` line later spells out as a number. Say that
-		 * here too, or a reader takes 0 for the smallest BAR1.
-		 */
-		pr_info(DRV_NAME ": target %s %s: want BAR1 %llu MiB%s, floor %llu MiB%s, BAR3 %llu MiB, bus idx pending\n",
-			pci_name(dev), cmp ? "cmp" : "peer", want >> 20,
-			(cmp ? bar1_gib : peer_bar1_gib) ? "" : " (the card's own maximum)",
-			floor >> 20,
-			floor ? "" : " (none: down to the bottom of its ladder)",
-			bar3_mib * SZ_1M >> 20);
 		nfound++;
 	}
 
@@ -1767,15 +1902,38 @@ static int collect_tree(struct shim_tree *t)
 			goto err;
 		}
 		tg->pdev = dev;		/* the reference we just took */
+		t->ntargets++;		/* so that an error below still puts it */
 		tg->cmp = is_cmp(dev);
-		tg->want = bar1_want(dev, tg->cmp);
+		/* Sizes before anything else, and asked only once: this is what
+		 * may unlock the card, and the ladder has to be read from the
+		 * capability in the state the card is in afterwards.
+		 */
+		ret = ask_bar1(dev, tg->cmp, do_commit, &tg->want);
+		if (ret)
+			goto err;
 		tg->floor = bar1_floor(dev, tg->cmp, tg->want);
 		tg->bar1 = tg->want;
 		tg->bar3 = bar3_mib * SZ_1M;
 		tg->nsupported = target_ladder(dev, tg->want, tg->supported,
 					       SHIM_MAX_SIZES);
 		tg->bus_idx = -1;
-		t->ntargets++;
+		if (!tg->nsupported) {
+			pr_err(DRV_NAME ": %s: no BAR1 size to shrink it to\n",
+			       pci_name(dev));
+			goto err;
+		}
+		/*
+		 * floor 0 is not "may be zero": it means the card has no floor
+		 * of its own and may go to the bottom of its ladder, which the
+		 * `ask bus idx` line later spells out as a number. Say that
+		 * here too, or a reader takes 0 for the smallest BAR1.
+		 */
+		pr_info(DRV_NAME ": target %s %s: want BAR1 %llu MiB%s, floor %llu MiB%s, BAR3 %llu MiB, bus idx pending\n",
+			pci_name(dev), tg->cmp ? "cmp" : "peer", tg->want >> 20,
+			(tg->cmp ? bar1_gib : peer_bar1_gib) ? "" : " (the card's own maximum)",
+			tg->floor >> 20,
+			tg->floor ? "" : " (none: down to the bottom of its ladder)",
+			bar3_mib * SZ_1M >> 20);
 	}
 
 	if (!t->ntargets) {
@@ -2324,7 +2482,7 @@ static int apply5(bool do_commit)
 	static struct shim_constraints c;
 	int i, shrinks = 0, ret, stage = 0;
 
-	ret = collect_tree(&t);
+	ret = collect_tree(&t, do_commit);
 	if (ret)
 		return ret;
 

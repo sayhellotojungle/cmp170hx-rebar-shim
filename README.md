@@ -10,8 +10,10 @@ on a boundary of its own size anyway, the BAR1s are laid back to back and each
 card's BAR3 is tucked into the alignment gap its own BAR1 leaves empty - a BAR3
 never sits between two BAR1s and never buys an alignment step of its own. Ranges
 the firmware already gave somebody else are routed around, and every card asks for
-the largest BAR1 *it* advertises; when the aperture disagrees the weakest card gives
-way first, never past a floor a card cannot live below. Which cards are there, how
+the largest BAR1 *it* advertises - and a locked CMP, which advertises only the
+size it happens to sit at, is sized from its framebuffer instead of being believed;
+when the aperture disagrees the weakest card gives way first, never past a floor a
+card cannot live below. Which cards are there, how
 many and where they hang is worked out at load time, so the same module has been
 used on 3x CMP 170HX and on a mixed tree of 2x A100 + 1x CMP 170HX.
 
@@ -197,7 +199,13 @@ Both rows come from the unit tests (`make test`) on the two trees this project h
 been validated on, and `mode=0` prints the same two numbers for your machine.
 Sizes are per card and read from the card: `bar1_gib=0` (default) means "the largest
 BAR1 this card advertises", so an A100 next to a CMP next to something nobody has
-added to the source yet needs no parameter. When the aperture cannot hold what every
+added to the source yet needs no parameter. One answer is refused rather than
+trusted: a CMP whose vendor lock is still closed reports exactly one BAR1 size, the
+one it sits at (64 MB on the tested card, where unlocked it advertises eleven sizes
+up to 64 GiB), which would be a card no driver can initialise - so the locked card is
+sized from the framebuffer it has to map, its floor pins it there, and the committed
+path unlocks it and asks it again, so the number that reaches hardware is the card's
+own. When the aperture cannot hold what every
 card asked for, the packer steps the *smallest* advertised BAR1 down first, one size
 the card itself supports at a time - a CMP never goes below its framebuffer view
 unless you say it may (`bar1_min_gib`), because a CMP with half a BAR1 is a card

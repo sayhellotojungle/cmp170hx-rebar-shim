@@ -21,6 +21,7 @@ stuck in `D`.
 | `no layout fits ... with the smallest supported sizes` | the aperture is genuinely too small for what was asked | read the three lines that follow, below |
 | `%s BAR1 ... is below its floor of ... MiB` | the packer returned a card smaller than it may be | our bug or a parameter conflict (`bar1_min_gib` above what the layout can give); report it with the `mode=0` log |
 | `no BAR1 size to ask for: the card advertises none and ... is 0` | auto sizes with a card whose ReBAR mask reads 0 | name the size (`bar1_gib=` / `peer_bar1_gib=`), or check the ReBAR capability (`lspci -vv -s <bdf>`) |
+| `BAR1 sizes unreadable, its ReBAR capability is locked (mask 0x40)` | a CMP whose vendor lock is closed answers with the one size it sits at, so the card cannot be asked how big it gets | expected in a dry run, which will not unlock the card: it sizes from the framebuffer and the floor pins it. If it appears with `commit=1` the unlock itself failed - check `pcfg_offset`/`pcfg_len`, and that BAR0 is assigned |
 | `no layout fits ... with the requested sizes` | `fit_auto=0`, so shrinking was refused | lower `bar1_gib` / `peer_bar1_gib`, or `fit_auto=1` |
 | `the ... reserved range(s) leave nothing at all inside ...` | the whole usable range is occupied | free it in the BIOS (above-4G decoding, MMIO size), or aim elsewhere with `top_start`/`top_end` |
 | `... sticks out of the usable ...: no window of ours can reach over it` | a bridge window of a subtree we do not move lies outside the aperture | benign warning; if *that* device's MMIO is broken afterwards, this is why |
@@ -60,6 +61,11 @@ cmp_rebar_shim: the 4 reserved range(s) leave 0x200000000-0xfffffffff, 511 MiB o
   before it makes a CMP useless. If the only way the aperture closes is to shrink a
   card you pinned, that is the answer - lower `bar1_min_gib` /
   `peer_bar1_min_gib`, or free address space.
+- A ladder of two, like `2 size(s) 65536 MiB..64 MiB`, is a locked CMP in a dry run:
+  the bottom entry is the one size the locked card would talk about and the top is
+  the fallback the shim used instead of it. After a committed boot the same card
+  lists every size it really supports (`11 size(s)` on the tested box), because
+  committing unlocks it before asking.
 - If the bottom is higher than the space you have, no amount of `fit_auto` helps: the
   card cannot be made smaller.
 - **the BARs alone** is what was asked for; **at the bottom of every ladder** is the

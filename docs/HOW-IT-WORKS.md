@@ -93,6 +93,17 @@ Nothing in the module knows that a CMP "is" 64 GiB or an A100 "is" 128 GiB:
   defaults) mean "the largest BAR1 size *this* card advertises in its ReBAR
   capability", read per device at load time, so a tree of different models needs no
   size per model. A number named on the command line overrides, per class.
+- **A CMP that is still locked is not believed.** Closed behind its vendor lock the
+  card answers with one size, the one it happens to sit at - `64MB` where the same
+  card unlocked advertises eleven sizes up to 64 GiB, both readings measured on the
+  tested box with the module having written nothing. Taking the locked answer
+  literally lays a card out at 64 MiB, so `rebar_answer_locked()` refuses it (a
+  single-entry mask on a CMP whose PCFG capability does not show the lock open, and
+  a mask that cannot be inspected at all is refused too, because guessing wrong
+  that way costs the machine its GPU) and the card is sized from the framebuffer it
+  has to map instead. The committed path unlocks the card and asks it again, so the
+  number that ends up in hardware is the card's own; a dry run cannot unlock
+  anything and says in the log whose number it is showing.
 - **When the aperture disagrees, the weakest BAR gives way first.** The packer
   starts with every card at the size it asked for; on `ENOSPC` it steps down *one*
   card - the one with the smallest advertised BAR1 (ties settled by the later
@@ -263,6 +274,7 @@ capability layout differs.
 |---|---|
 | `is_cmp` / `is_peer` / `is_target` | match `cmp_devices` / `peer_devices` / `peer_class` |
 | `card_max_bar1` / `bar1_want` / `bar1_floor` | a card's own advertised maximum, the size to ask it for, how far it may be shrunk |
+| `rebar_answer_locked` / `ask_bar1` | whether a card's ReBAR answer can be trusted, and the one place that unlocks a card in order to ask it |
 | `target_ladder` | a card's ReBAR sizes, requested size first |
 | `collect_tree` | walk targets to the host bridge, record the chain, log the tree |
 | `plan_bridges` / `add_avoid` | turn the live resource tree into constraints |

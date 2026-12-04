@@ -27,6 +27,20 @@ since 2026-11-04, then rewrites what it does with the addresses.
   defaults) take the largest BAR1 **that card** advertises in its ReBAR
   capability, so an A100 beside a CMP beside a card this source has never heard
   of needs no size in the configuration. A named size still overrides.
+- **But a locked CMP is not believed.** Cold, before anybody opens its vendor
+  lock, the tested card's ReBAR capability reports exactly one BAR1 size - mask
+  `0x40`, the 64 MiB it happens to sit at, with the PCFG copy reading `0x400` -
+  while the same card unlocked reports mask `0x1ffc0`, eleven sizes up to 64 GiB
+  (its PCFG copy then reads `0x1ffc00`, the same mask shifted by four). Laying a
+  card out at what the locked answer says gives it a BAR1 its driver cannot
+  initialise against. `rebar_answer_locked()` now spots that answer - one entry,
+  a CMP, and a PCFG capability that does not show the lock open, with "cannot
+  inspect it" counted as locked, since guessing the other way costs the GPU - and
+  the card is sized from `CMP_FB_BAR1`, its framebuffer's own view, floored there
+  so the packer cannot shrink it. `unlock_rebar()` was split into `unlock_cap()`
+  and `write_size_index` so the commit path can open the lock while it is still
+  collecting sizes, ask the card again, and then program what it said; a dry run
+  cannot unlock anything and logs whose number it is showing.
 - Degradation follows capability: when the aperture cannot hold what every card
   asked for, the packer steps the **smallest** advertised BAR1 down first, one
   supported size at a time, and the biggest card is the last to lose anything.

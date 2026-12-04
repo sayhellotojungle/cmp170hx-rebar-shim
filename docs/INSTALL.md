@@ -121,7 +121,7 @@ loaded one was told. The ones that decide the layout:
 
 | Parameter | Meaning |
 |---|---|
-| `bar1_gib` / `peer_bar1_gib` | BAR1 for the CMPs / for the peer cards; **0 (the default) = the largest BAR1 that card advertises**, so a mixed tree needs no size per model. A CMP that advertises more than its framebuffer view is asked for that too - name `bar1_gib=64` to pin it to the framebuffer view instead |
+| `bar1_gib` / `peer_bar1_gib` | BAR1 for the CMPs / for the peer cards; **0 (the default) = the largest BAR1 that card advertises**, so a mixed tree needs no size per model. A CMP whose vendor lock is closed advertises only the size it sits at, and is sized from its framebuffer instead (the commit unlocks it and asks again). A CMP that advertises more than its framebuffer view is asked for that too - name `bar1_gib=64` to pin it to the framebuffer view instead |
 | `bar1_min_gib` / `peer_bar1_min_gib` | how far the packer may shrink a CMP / a peer; 0 = a CMP keeps its ask (its BAR1 is the framebuffer view) and a peer goes as small as it will go |
 | `bar3_mib` | BAR3 for every target |
 | `cmp_devices` / `peer_devices` | comma separated device IDs |
