@@ -266,6 +266,15 @@ advertisements and comes to the same layout with no size in the configuration.
 - Still hardware-specific: the CMP 170HX (TU102) PCFG offsets, and ReBAR must be
   implemented by the card. 32-bit BARs and non-prefetchable windows are out of
   scope; `mode=1` keeps its fixed 64 GiB start.
+- A CMP's BAR1 comes out exactly the size of its framebuffer - 64 GiB for 64 GB,
+  which is that card's own maximum - so a driver has no room to keep anything
+  inside BAR1 for itself. A build that reaches the framebuffer through the BAR1
+  *mailbox* does keep something there (512 MiB, in `kern_bus_gm107.c`), so its view
+  ends up 512 MiB short of the memory it has to map and it refuses the card while
+  every address in the log is correct. Cards with slack do not notice: an A100 takes
+  128 GiB of BAR1 for 80 GiB of framebuffer. Nothing here can widen a BAR1 past what
+  the card advertises; the fix is that 512 MiB becoming 2 MiB in the driver source
+  ([`docs/HOW-IT-WORKS.md`](docs/HOW-IT-WORKS.md#a-bar1-exactly-the-size-of-the-framebuffer)).
 - One host bridge: targets hanging off two root ports is refused, not handled.
 - No DKMS - rebuild for each kernel update. Tested with `initramfs-tools`.
 

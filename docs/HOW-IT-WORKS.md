@@ -103,7 +103,11 @@ Nothing in the module knows that a CMP "is" 64 GiB or an A100 "is" 128 GiB:
   that way costs the machine its GPU) and the card is sized from the framebuffer it
   has to map instead. The committed path unlocks the card and asks it again, so the
   number that ends up in hardware is the card's own; a dry run cannot unlock
-  anything and says in the log whose number it is showing.
+  anything and says in the log whose number it is showing. That floor is also the
+  smallest BAR1 a CMP can be given, so on a card whose own maximum equals its
+  framebuffer - a 64 GB CMP at 64 GiB - the shim hands out a BAR1 with nothing to
+  spare, which one driver mode cannot use: see "A BAR1 exactly the size of the
+  framebuffer" below.
 - **When the aperture disagrees, the weakest BAR gives way first.** The packer
   starts with every card at the size it asked for; on `ENOSPC` it steps down *one*
   card - the one with the smallest advertised BAR1 (ties settled by the later
@@ -275,6 +279,39 @@ The `--p2p` build sets `RMForceStaticBar1=1` (treat BAR1 as static) and
 so the driver's own resize is skipped and it logs `keeping stock size` /
 `final size = 65536 MB`. `tools/p2p_test.py` then verifies real `cuMemcpyPeer`
 transfers.
+
+### A BAR1 exactly the size of the framebuffer
+
+The floor of a CMP is the view its framebuffer needs, and the card cannot go above
+its own advertised maximum. So on a 64 GB CMP - whose maximum *is* 64 GiB - the BAR1
+the shim lays out is exactly the framebuffer, byte for byte, with no address space
+in front of it or behind it. That is a legal BAR and a legal plan; it is also the
+tightest thing this project can produce, and a driver that maps the framebuffer
+through the BAR1 **mailbox** path does not fit inside it.
+
+That path puts a buffer region at the bottom of BAR1, in front of the framebuffer
+view - 512 MiB in `kern_bus_gm107.c` at the time of writing. The usable aperture is
+then 64 GiB minus 512 MiB, which is *smaller than the framebuffer it has to map*, and
+the driver refuses to register the card. What makes this confusing from the logs is
+that every check the shim has passes at that moment: the BAR is 64 GiB, the registers
+match the plan, `lspci` says `size=64G`, `scripts/verify.sh` is green. The refusal
+happens one level above the layout.
+
+An A100 does not run into it: 80 GiB of framebuffer inside the 128 GiB BAR1 it asks
+for leaves 48 GiB of slack, and the 512 MiB comes out of that. Nothing in the shim is
+wrong and nothing in the shim can fix it - there is no larger BAR1 for a CMP to ask
+for, and shrinking is refused by the floor. The fix is one number on the driver side:
+in `kern_bus_gm107.c`, where the mailbox BAR1 setup reserves that buffer in front of
+the framebuffer view, 512 MiB becomes 2 MiB - the granularity that aperture works at
+anyway - and the driver behaves the same in every other case. The general rule to
+take from it is that a BAR1 strictly larger than the framebuffer is worth having
+where the card and the aperture allow it; on a CMP whose maximum equals its
+framebuffer, that leaves the driver patch.
+
+Neither validated box went through this: both log `final size = 65536 MB` against a
+64 GiB BAR1, i.e. that driver used the whole BAR1 as the framebuffer view. The
+mailbox offset is therefore documented rather than reproduced here - see
+[`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) for how it shows up.
 
 ## Constants
 

@@ -169,6 +169,15 @@ since 2026-11-04, then rewrites what it does with the addresses.
   every parameter.
 - Docs: the packing arithmetic, the two validated configurations, what each
   mode does, and how to read a `no layout fits`.
+- Docs: the one case where a correct layout is still not enough. A CMP's BAR1 is
+  exactly its framebuffer - 64 GiB for 64 GB, which is that card's own maximum and
+  what the aperture gives when there is nothing left above it - so a driver that
+  reaches the framebuffer through the BAR1 **mailbox**, and keeps a 512 MiB buffer
+  at the bottom of BAR1 while it does, ends up with a view 512 MiB smaller than the
+  memory it has to map and refuses the card with every address in the log correct.
+  A peer with slack never sees it (an A100 takes 128 GiB of BAR1 for 80 GiB of
+  framebuffer). The shim has no parameter for it and no way around it; the fix is
+  that 512 MiB becoming 2 MiB in `kern_bus_gm107.c`.
 
 ## 0.1.2 - 2026-10-30
 

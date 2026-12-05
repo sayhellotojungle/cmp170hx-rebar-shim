@@ -52,6 +52,23 @@ static and use it for BAR1-P2P; with the shim BAR1 is already 64 GiB, so it logs
 `keeping stock size` / `final size = 65536 MB` instead of resizing. `RMPcieP2PType=1`
 enables the P2P path.
 
+## A mailbox driver and a 64 GiB BAR1
+
+The shim gives a 64 GB CMP a 64 GiB BAR1 and no more, because 64 GiB is the largest
+that card advertises: BAR1 and framebuffer come out exactly the same size, with
+nothing to spare. A driver build that reaches the framebuffer through the BAR1
+*mailbox* reserves a buffer region at the bottom of BAR1 - 512 MiB, in
+`kern_bus_gm107.c` - so its view is 64 GiB - 512 MiB and it will not register a card
+whose framebuffer is 64 GB, however correct the BAR is. An A100 next to it is
+unaffected (128 GiB of BAR1 around 80 GiB of framebuffer), so on a mixed box this
+only shows up where the aperture left nothing over.
+
+The fix is in the driver, not in a shim parameter: change that 512 MiB to 2 MiB and
+rebuild. The tested boxes run a driver that maps the framebuffer across the whole
+BAR1, so this is a caveat for other builds rather than something the configuration in
+this repo needs; details in
+[`HOW-IT-WORKS.md`](HOW-IT-WORKS.md#a-bar1-exactly-the-size-of-the-framebuffer).
+
 ## Install and boot order
 
 ```bash

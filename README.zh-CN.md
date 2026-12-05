@@ -233,6 +233,13 @@ ReBAR 声明里读（A100 的 128 GiB、CMP 的 64 GiB），配置里不再需�
 - 任何一台机器 commit 之前都先跑 `mode=0`。
 - 仍然依赖具体硬件：CMP 170HX（TU102）的 PCFG 偏移，以及卡要实现 ReBAR。
   32 位 BAR 与非预取窗口不在范围内；`mode=1` 保留它固定的 64 GiB 起点。
+- CMP 的 BAR1 排出来正好等于显存大小——64 GB 显存对应 64 GiB，而这已经是该卡声明的
+  最大一档——所以驱动在 BAR1 里没有任何余地给自己留东西。走 BAR1 **mailbox** 访问显存
+  的驱动偏偏会在里面留一段缓冲（512 MiB，在 `kern_bus_gm107.c` 里），它的显存视图因此
+  比要映射的显存少 512 MiB，就会拒绝登记这张卡，而此刻日志里每个地址都是对的。有余量
+  的卡碰不到这个问题：A100 用 128 GiB BAR1 装 80 GiB 显存。BAR1 不可能超过卡自己声明的
+  最大档，所以只能改驱动：把那 512 MiB 改成 2 MiB（详见
+  [`docs/HOW-IT-WORKS.md`](docs/HOW-IT-WORKS.md#a-bar1-exactly-the-size-of-the-framebuffer)）。
 - 只支持一个主机桥：目标卡在两个根端口下会直接拒绝，而不是硬撑。
 - 无 DKMS，内核升级后要重编。实测用 `initramfs-tools`。
 

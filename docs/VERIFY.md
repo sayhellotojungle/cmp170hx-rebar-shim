@@ -57,6 +57,12 @@ all `cmp_rebar_shim` lines appear **before** `NVRM`, ending in
 booter retries (`status=0xffff`) are fine as long as the final `normal BooterLoad
 status=0x0` and `RmInitAdapter` completion appear.
 
+One `RmInitAdapter failed` that is *not* a layout problem: a CMP whose BAR1 is
+exactly its framebuffer (64 GiB, the card's own maximum), where the driver reaches
+the framebuffer through the BAR1 mailbox and keeps 512 MiB of BAR1 for itself. The
+shim's checks pass, `lspci` says 64 GiB, and the driver still refuses the card - see
+[`TROUBLESHOOTING.md`](TROUBLESHOOTING.md#a-bar1-exactly-the-size-of-the-framebuffer).
+
 ## BARs by hand
 
 `verify.sh` decides what to look at from the module's parameters, not from a device

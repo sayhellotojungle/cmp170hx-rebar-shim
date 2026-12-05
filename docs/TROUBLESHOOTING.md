@@ -48,6 +48,7 @@ stuck in `D`.
 | `RmInitAdapter failed`, `Booter status 0x65/0xffff` | BAR1 too small at probe | make the shim run before NVIDIA; cold reboot |
 | `MMUTest BAR0 window offset 0x.. returned garbage 0x0` on the **first** probe of every GPU, then `unexpected WPR2 already up` on every retry | the driver wrote its test pattern through the card's virtual BAR2 - the BAR3 window - and nothing was there to receive it. A BAR3 the card decodes somewhere other than where the kernel mapped it does exactly that, and the abandoned first attempt leaves the WPR2 that all later retries then trip over | `scripts/verify.sh` compares the BAR registers with the tree and fails on it; the module's own `verify` line now prints both. A cold reboot is needed either way: the WPR2 a dead probe left behind does not go away on its own |
 | `RmInitAdapter failed! (0x62:0x40:2674)` on **every** GPU, `API mismatch: ... this kernel module has the version` in the same log | the `nvidia.ko` in the kernel and the userland libraries are different versions - a driver removed around its own leftovers. The BAR layout is not the cause: the same box, same shim, `commit=0`, logs the same mismatch | compare `/sys/module/nvidia/version` with `libnvidia-ml.so.*`; install a matching driver before believing any P2P result |
+| The shim, `lspci` and `scripts/verify.sh` all agree a CMP's BAR1 is 64 GiB, and the driver still will not register that card (`RmInitAdapter failed`, nothing in `nvidia-smi`), on a box where that BAR1 is exactly the framebuffer | a driver that reaches the framebuffer through the BAR1 mailbox keeps a 512 MiB buffer at the bottom of BAR1, so its view is 64 GiB - 512 MiB, smaller than the 64 GB it has to map | not the layout: run a driver that maps BAR1 flat, or change that 512 MiB to 2 MiB in `kern_bus_gm107.c` and rebuild - see the section below |
 | `pref window reads 0x..-0x.., wanted 0x..-0x..` | the bridge really did not take the window - the read-back decodes all four registers (base/limit words plus both upper dwords), so a mismatch here is the hardware, not the arithmetic | check the bridge is 64-bit prefetchable and the aperture can reach the address; the tree is rolled back and the cards stay as they were |
 | `nvidia-smi` hangs / D state | GSP failed on a 64 MiB BAR1 | stop the caller, `rmmod nvidia*` if possible, else cold reboot; don't loop |
 | `topo -p2p` = GNS, `canAccess=0` | NVIDIA loaded before the shim | cold reboot with the shim in the initramfs |
@@ -134,6 +135,32 @@ sizes in the log, and the P2P dwords in `params`. Fix the shim/initramfs first, 
 cold reboot - a failed GSP init can leave the GPU in a bad state. Recovery: stop the
 media/persistence service, `sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia`
 if it unloads, otherwise power-cycle.
+
+## A BAR1 exactly the size of the framebuffer
+
+The tightest layout this project produces is a CMP whose BAR1 equals its
+framebuffer: 64 GiB for 64 GB. That is what a 64 GB CMP always gets - 64 GiB is the
+largest BAR1 that card advertises - and it is what the aperture hands out when there
+is nothing above it to give. The plan is legal, the registers match it, and
+`scripts/verify.sh` is green. But a driver that reaches the framebuffer through the
+BAR1 **mailbox** keeps a 512 MiB buffer at the bottom of BAR1, in front of the
+framebuffer view: its view is 64 GiB - 512 MiB, smaller than the memory it has to
+map, and it refuses the card. A peer with slack does not show this - an A100 takes a
+128 GiB BAR1 for 80 GiB of framebuffer, so the 512 MiB comes out of 48 GiB of unused
+address space - which is how a mixed box hides the problem until the aperture is
+tight enough that a CMP gets exactly what it needs.
+
+There is no shim parameter for it, because there is nothing to change here: the BAR
+is the size it has to be. Two ways out, both on the driver side:
+
+- run a driver that maps the framebuffer over the whole BAR1 (what both validated
+  boxes do: `final size = 65536 MB` against a 64 GiB BAR1);
+- or patch the mailbox reservation in `kern_bus_gm107.c` from 512 MiB to 2 MiB and
+  rebuild. 2 MiB is the granularity that aperture already works at, and the driver
+  behaves the same in every other case.
+
+Why the shim cannot dodge it, and where the offset comes from:
+[`HOW-IT-WORKS.md`](HOW-IT-WORKS.md#a-bar1-exactly-the-size-of-the-framebuffer).
 
 ## Recovery
 
